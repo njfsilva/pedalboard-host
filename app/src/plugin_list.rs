@@ -78,13 +78,18 @@ impl App {
             ));
         }
         if !found.is_empty() {
-            for p in found {
-                self.settings.plugins.retain(|o| !o.same_plugin(&p));
-                self.settings.plugins.push(p);
-            }
-            self.settings.plugins.sort_by_key(|p| p.name.to_lowercase());
-            self.settings.save();
+            self.remember_plugins(found);
         }
+    }
+
+    /// Adds newly found plugins to the known list, in place of older entries for the same plugin.
+    pub(crate) fn remember_plugins(&mut self, found: Vec<plugins::PluginInfo>) {
+        for p in found {
+            self.settings.plugins.retain(|o| !o.same_plugin(&p));
+            self.settings.plugins.push(p);
+        }
+        self.settings.plugins.sort_by_key(|p| p.name.to_lowercase());
+        self.settings.save();
     }
 
     pub fn plugin_list_window(&mut self, ctx: &Context) {

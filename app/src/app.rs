@@ -21,6 +21,8 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+pub mod file_drop;
+
 pub const TITLE: &str = "Pedalboard Host";
 pub const UNTITLED: &str = "<untitled>";
 const MENU_H: f32 = 24.0;
@@ -105,6 +107,8 @@ impl Patch {
 pub enum Cmd {
     New,
     Open,
+    /// Opens the patch file let go over the main window (`App::dropped_patch`).
+    OpenDropped,
     Save,
     SaveAs,
     SaveAsDefault,
@@ -198,6 +202,10 @@ pub struct App {
     pub tray: Option<crate::tray::Tray>,
     pub tray_hide: u8,
     restarts: Restarts,
+    /// Drops waiting for their new plugin files to be examined.
+    drops: Vec<file_drop::PendingDrop>,
+    /// The patch file a drop on the main window opens once any unsaved changes are dealt with.
+    dropped_patch: Option<PathBuf>,
 }
 
 fn hwnd_of(cc: &eframe::CreationContext<'_>) -> isize {
@@ -300,6 +308,8 @@ impl App {
             tray: None,
             tray_hide: 0,
             restarts: Restarts::default(),
+            drops: Vec::new(),
+            dropped_patch: None,
         };
         app.start_presets();
         crate::subwin::set_main(app.hwnd);
@@ -643,7 +653,7 @@ impl App {
         if matches!(cmd, Cmd::Exit) && self.shot.is_none() && self.hide_to_tray() {
             return;
         }
-        if matches!(cmd, Cmd::New | Cmd::Open | Cmd::Exit | Cmd::Quit) && self.dirty && self.shot.is_none() {
+        if matches!(cmd, Cmd::New | Cmd::Open | Cmd::OpenDropped | Cmd::Exit | Cmd::Quit) && self.dirty && self.shot.is_none() {
             self.dlg.confirm = Some(cmd);
             return;
         }
@@ -669,6 +679,11 @@ impl App {
         }
         match cmd {
             Cmd::New => self.new_file(),
+            Cmd::OpenDropped => {
+                if let Some(p) = self.dropped_patch.take() {
+                    self.open_path(p);
+                }
+            }
             Cmd::Open => {
                 if let Some(p) = crate::subwin::pick_file(self.pdl_dialog()) {
                     self.open_path(p);
@@ -855,6 +870,7 @@ impl App {
                     self.sync_bar(id);
                 }
                 Action::UserPresets(_) => self.open_presets(),
+                Action::FilesDropped(files, at) => self.files_dropped(files, at),
             }
         }
         if changed {
@@ -997,6 +1013,7 @@ impl eframe::App for App {
         self.check_device(ctx);
         // Before the plugins' idle, which may close a window whose bar still has typing to pass on.
         self.bar_events();
+        self.poll_drops();
         let sr = self.engine.sample_rate();
         let mut errors = Vec::new();
         {
@@ -1034,10 +1051,14 @@ impl eframe::App for App {
             // (scrollbar rims, corner) sit one pixel lower in the original's picture.
             let field_r = Rect::from_min_max(panel.min, pos2(panel.right(), panel.bottom() - BAR_H + 1.0));
             let acts = self.field.show(ui, field_r, &mut self.graph, &self.scheme, &self.settings.plugins);
+            let board_took_drop = acts.iter().any(|a| matches!(a, Action::FilesDropped(..)));
             self.apply(acts);
             self.refresh_latency();
             self.bottom_bar(ui, panel);
             self.menu_bar(ui, menu_r);
+            if !board_took_drop {
+                self.panel_drop(ui, panel);
+            }
         });
         self.windows(ctx);
         app_mappings::keyboard::enable(!crate::subwin::typing(ctx) && !crate::subwin::modal()
@@ -1058,6 +1079,9 @@ impl eframe::App for App {
             }
         }
         self.update_title(ctx);
+        if !self.drops.is_empty() {
+            ctx.set_cursor_icon(CursorIcon::Progress);
+        }
         if self.shot.is_some() {
             self.screenshot(ctx);
         } else if self.engine.running {

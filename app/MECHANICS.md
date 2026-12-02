@@ -143,7 +143,7 @@ Colour-scheme files:
 - **Empty-field hint (PluginField paint 0x140078d80):** after filling Field Background, it draws "<double-click to add processor>" with drawText into the rectangle (400, 230, 300, 30) in field coordinates, so it scrolls with the field and doesn't follow the window size.
   - Justification 0x21 is centred-left: the text starts at x = 400 and is centred vertically in the 30 px. Paint sets no font, so JUCE's default 14 applies. The colour is Text Colour with its alpha multiplied by 0.5 (0x14042ee44).
   - It shows while the flag at PluginField + 0x298 is set. Only the constructor (0x140077df0) sets it, at 0x140078036. It's cleared after a processor is added from the add menu (0x140079160), after a dropped file adds one (0x14007a418), and by clearDoubleClickMessage (0x140080130), which switchPatch (0x140039720, call at 0x140039979) runs after loading a stored patch. So the hint doesn't come back when every processor is deleted.
-  - The rebuild hides it the same way: when a processor is added from the panel, and when a stored patch loads.
+  - The rebuild hides it the same way: when a processor is added from the panel, and when a stored patch loads. It also hides it after any drop that adds a box (**estimated**: the original clears it only after a sound-file drop, not after a plugin drop).
 - **Add menu (PluginField mouseDown 0x140078fc0):** opens at the mouse on the press that makes exactly a double-click (getNumberOfClicks() == 2), with any button, on empty field.
   - Contents: KnownPluginList::addToMenu (0x140101280) on the tree from createTree (0x140101400), sorted alphabetically. That's one flat list with no headings or folders. Each item is the plain name, enabled and unticked, with id = list index + 0x324503F4.
   - The list holds every scanned plugin plus the 7 built-ins. The MainPanel constructor (0x140032030) adds the built-ins with KnownPluginList::addType (0x1400ffad0) at 0x140034439..0x140034514, in the order Level, File Player, Output Toggle, VU Meter, Audio Recorder, Metronome, Looper (category "Pedalboard Processors", format "Internal", 0x140062f80). The Audio, Midi and OSC boxes and the Midi Interceptor are not in it.
@@ -154,7 +154,30 @@ Colour-scheme files:
   - When the processor can't be created, a message titled "Couldn't create filter" (0x14040ffa8) shows the error (0x140218bd0). The rebuild uses that title and also names the plugin.
   - Otherwise it stores the click's whole-pixel x and y as the node's "x" (0x14040ff9c) and "y" (0x14040ffa0) properties, and wraps every processor except the I/O boxes in a bypass wrapper (0x1400013a0).
   - The new box (0x14007b550) reads them back with toInt and calls setBounds (0x1401abc10, at 0x14007b866), so its top-left lands on the click point. The rebuild floors the press point to whole field pixels and puts the box there.
-- **Dropping files on the field (0x140079a10):** the original checks a dropped file's extension against .dll and the sound types .wav, .aif, .aiff, .ogg, .flac and .wma (strings 0x140417370..0x140417398, 0x140283690), and adds a box where it lands. Plugins go through addFilter. A sound file gets a processor built for it (0x140064150, used only here, probably a File Player), added through 0x14002c9a0. **Not in the rebuild yet.**
+- **Dropping files on the field:**
+  - **Which drops it takes (isInterestedInFileDrag 0x140079360):** any drop with at least one file whose name ends in ".dll" (0x140417370) or a sound ending: ".wav" (0x140283690), ".aif" (0x140417378), ".aiff" (0x140417380), ".ogg" (0x140417388), ".flac" (0x140417390) or ".wma" (0x140417398). The check is a case-sensitive endsWith (0x140121a30).
+  - **What it does (filesDropped 0x140079a10):** one of two things, never both.
+    - When any dropped file ends in ".dll", all the dropped files go to scanAndAddDragAndDroppedFiles (0x1401001e0), which goes into folders too. Plugins already in the plugin list are taken from it without a rescan (scanAndAddFile with dontRescan set); new ones are scanned and added to the list (addType). Each plugin found becomes a box through addFilter (0x14002c6b0) at the drop point, and the point moves 100 px right and 100 px down after each one. The empty-field hint stays.
+    - Otherwise, when any dropped file has a sound ending, it makes a File Player (constructor 0x140064150) for every dropped file, all on the drop point, and adds each through 0x14002c9a0. Then it clears the hint flag (0x14007a418). A sound that can't be read leaves its File Player silent, with no message (setFile 0x140064490).
+  - **The rebuild** (**estimated** where it differs):
+    - Endings match whatever their case ("DELAY.DLL" counts). ".vst3" files and bundles count as plugins and ".mp3" as a sound.
+    - Plugins follow the original: dropped folders are searched only when a plugin file comes with them, plugins already in the list are used as they are (matched by file), and new files are examined away from the window by the same helper process as a scan from the plugin list, with a busy pointer until it ends. They join the plugin list, and each plugin becomes a box at the drop point, the next 100 px right and down.
+    - Each sound file gets its own File Player, 100 px right and down from the box before, after any plugins; other files in the drop are left out. So a drop with plugins and sounds adds both, where the original adds only the plugins.
+    - Files that hold no plugin, plugins that can't be created and sounds that can't be read are named in a message.
+    - The drop point is the mouse pointer when the files are let go, since the window system reports no drop position. The board leaves drops outside the field, onto a dialog or menu over it, or while a question is open.
+- **Dropping patch files on the main window (MainPanel::isInterestedInFileDrag 0x14003a670, filesDropped 0x14003a740):**
+  - **Which drops it takes:** the main panel, which is everything below the menu bar, takes any drop with at least one file whose name ends in ".pdl" (0x140282c30). It uses the same case-sensitive endsWith (0x140121a30).
+    - JUCE offers a drop to the innermost interested component first. So over the board, a drop holding a plugin or sound file goes to the board, and its ".pdl" files are ignored.
+    - The menu bar belongs to the window, not the panel, so drops on it do nothing.
+  - **What it does:** for each ".pdl" file, in drop order:
+    - When the name is an existing file (existsAsFile: GetFileAttributesW, rejecting the folder bit 0x10), it calls the document's loadDocument (vtable +0x18). That replaces the patches and plays patch 1. When the option to keep audio settings in patch files is on, it also applies the stored audio setup.
+    - Otherwise it shows a message titled "File error" (0x1404113a8, used at 0x14003aa37) that reads "Could not locate file: " (0x140411378, used at 0x14003a96e) followed by the path (showMessageBox 0x140218bd0).
+  - loadDocument neither asks about unsaved changes nor changes the document's file. The title keeps the old name, and the next Save writes the dropped patches over the file that was open before.
+  - **The rebuild** (**estimated** where it differs):
+    - ".pdl" matches in any case. Missing files get the same message, one each.
+    - Only the last ".pdl" that exists opens, since that is what the original ends up with.
+    - It opens like File > Open: after the unsaved-changes question, it becomes the file Save writes, the title and the remembered last file.
+    - Drops onto a dialog or menu over the panel, or while a question is open, are ignored.
 - **Double-clicks (JUCE getNumberOfMultipleClicks, 0x1401b4ae0):**
   - The last 4 presses are kept.
   - An earlier press i (1 = the press just before) joins the current one when all of these hold:
@@ -249,7 +272,11 @@ Defaults of a new box (constructors): Looper input and loop gain 1.0, Auto-play 
 ### File Player and Audio Recorder
 
 - File Player: Return to Zero, then Trigger, then Read Position are applied at the start of a block. With Sync it follows the main transport's position.
-- Sound files: the File Player and the Metronome's sound pickers offer the original's wildcard "*.wav;*.aif" (0x1402813a0), which JUCE reads with its WAV and AIFF formats. The rebuild reads WAV and AIFF, and uncompressed AIFF-C, choosing by the file's header. The Recorder's save dialog offers WAV only, since it always writes WAV.
+- Sound files:
+  - The original's format manager (registerBasicFormats 0x1400ab750, set up at 0x140276d10) holds, in order, WAV (0x1400ecbe0), AIFF (0x1400b2ab0), FLAC (0x1400c5e80), Ogg-Vorbis (0x1400e5630) and Windows Media (0x1400edd50, through Wmvcore.dll, claiming ".mp3 .wmv .asf .wm .wma" at 0x1403f9e58). JUCE picks the reader by the file's ending. setFile (0x140064490) streams the file with 0x8000 samples read ahead.
+  - The File Player and the Metronome's sound pickers offer the original's wildcard "*.wav;*.aif" (0x1402813a0); other kinds reach a File Player by a drop or from a stored patch.
+  - The rebuild (**estimated** where it differs): both pickers add a second choice, "All sound files" (wav, aif, aiff, ogg, flac, wma, mp3). The reader is picked by the file's first bytes, not its ending. WAV, AIFF with uncompressed AIFF-C, FLAC (also behind an ID3 tag) and Ogg Vorbis are read by the program itself; anything else (WMA, MP3, and any WAV, FLAC or Ogg file it can't read itself) goes to Windows' Media Foundation decoders, which take Wmvcore's place. The whole sound is loaded into memory before it plays, so playback never waits on the disk.
+  - The Recorder's save dialog offers WAV only, since it always writes WAV.
 - Audio Recorder (0x140068610): deletes an existing file first. If that fails it says "Could not delete existing file" and "Have you got the file open elsewhere? (e.g. in another File Player)". It then writes 16-bit stereo WAV at the device rate through a background writer.
 
 Control sizes: each built-in's getSize is the last entry (offset 0x138) of its vtable, which was matched to its class through the MSVC type records.

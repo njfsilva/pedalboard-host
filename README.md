@@ -34,6 +34,8 @@ Pedalboard Host is a modern rebuild of **Pedalboard2 v2.09 (64-bit)**, the JUCE-
 - 🎛️ **Patch canvas**: add processors with a double-click and connect audio and parameter pins with cables. Loaded patches are fitted to the available space.
 - 🔌 **VST2 and VST3 plugins**, scanned in a separate process so a crashing plugin can't take the host down.
 - 🧩 **[Built-in processors](docs/built-in-processors.md)**: level, output toggle, VU meter, file player, recorder, metronome and looper.
+- 🎵 **[Sound files](docs/built-in-processors.md#sound-files)**: the File Player and Metronome play WAV, AIFF, FLAC, Ogg Vorbis, MP3 and WMA.
+- 📥 **[Drag and drop](docs/drag-and-drop.md)**: drop plugins or sound files onto the board to add them, or drop a `.pdl` file onto the window to open it.
 - ⚡ **[Low-latency audio](docs/audio.md)** through ASIO or Windows Audio (WASAPI).
 - 🔀 **[Mixed audio systems](docs/audio.md#mix-asio-and-windows-audio)**: use ASIO and WASAPI independently for input and output, bridged across sample rates and clocks.
 - 📊 **[Latency display](docs/audio.md#latency-display)**: plug-in delay, plus estimated input-to-output latency on mixed routes.
@@ -73,7 +75,7 @@ pedalhost.exe [file.pdl]
 
 1. Choose your device in **Options → Audio Settings**.
 2. Scan for plugins in **Options → Plugin List**.
-3. **Double-click** an empty part of the canvas to add a processor.
+3. **Double-click** an empty part of the canvas to add a processor, or drop plugin and sound files onto it.
 4. Drag from an output pin to an input pin to connect them.
 5. Click **e** on a processor box to open its editor or **m** to map controls to that processor's parameters.
 
@@ -86,7 +88,8 @@ Settings are stored in `%APPDATA%\PedalboardHost\settings.json`, and the default
 | [Audio setup and latency](docs/audio.md) | ASIO and WASAPI, mixing systems, the audio bridge, the latency display and how the engine works |
 | [MIDI, OSC and application mappings](docs/mappings.md) | Controller inputs, parameter mappings and command shortcuts |
 | [Patch and preset management](docs/patches-and-presets.md) | The patch organiser, preset bars, the preset library and file locations |
-| [Built-in processors](docs/built-in-processors.md) | The processors included with the host |
+| [Built-in processors](docs/built-in-processors.md) | The processors included with the host and the sound file formats they read |
+| [Drag and drop](docs/drag-and-drop.md) | Dropping plugins, sound files and patch files onto the window |
 | [System tray](docs/system-tray.md) | Running hidden, starting in the tray and desktop windows |
 | [Development notes](docs/development.md) | Building, command-line options, project layout and design notes |
 | [Mechanics notes](app/MECHANICS.md) | Values taken from the original program and compatibility details |
@@ -99,6 +102,8 @@ Settings are stored in `%APPDATA%\PedalboardHost\settings.json`, and the default
 - The Metronome uses the device's actual sample rate instead of assuming 44.1 kHz
 - The Looper keeps loops in memory (up to 120 s). Loops aren't saved with the patch.
 - Boxes can be renamed by double-clicking their title
+- Dropped `.vst3` plugins are accepted, and a drop holding both plugins and sound files adds both. A dropped `.pdl` file asks about unsaved changes and becomes the file **Save** writes to; the original kept the old file name, so the next Save overwrote the previous file.
+- Sound files are recognised by their contents rather than their extension. MP3 and WMA use Windows' current media decoders, and the file pickers add an **All sound files** filter.
 - Host dialogs and built-in and generic editors share the main window's taskbar button
 
 See [`app/MECHANICS.md`](app/MECHANICS.md) for the full list.
@@ -114,4 +119,4 @@ Pedalboard Host is free software: you can redistribute it and/or modify it under
 ## Acknowledgements
 
 - **[Pedalboard2 by Niall Moody](https://www.niallmoody.com/work/pedalboard2/)**, the original application this project recreates
-- [egui / eframe](https://github.com/emilk/egui), [cpal](https://github.com/RustAudio/cpal), [midir](https://github.com/Boddlnagg/midir), [rtrb](https://github.com/mgeier/rtrb), [hound](https://github.com/ruuda/hound), [roxmltree](https://github.com/RazrFalcon/roxmltree)
+- [egui / eframe](https://github.com/emilk/egui), [cpal](https://github.com/RustAudio/cpal), [midir](https://github.com/Boddlnagg/midir), [rtrb](https://github.com/mgeier/rtrb), [hound](https://github.com/ruuda/hound), [claxon](https://github.com/ruuda/claxon), [lewton](https://github.com/RustAudio/lewton), [roxmltree](https://github.com/RazrFalcon/roxmltree)

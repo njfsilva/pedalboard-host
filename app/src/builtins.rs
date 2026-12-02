@@ -10,7 +10,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering:
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+mod sound_files;
 mod view;
+
+pub use sound_files::SOUND_TYPES;
+use sound_files::{read_flac, read_media, read_ogg, sniff, Format, Samples};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -263,17 +267,26 @@ pub struct Clip {
     pub overview: Vec<[f32; 4]>,
 }
 
-/// Reads a sound for the File Player or the Metronome. The original's file boxes offer
-/// "*.wav;*.aif" (0x1402813a0), read by JUCE's WAV and AIFF formats; the file's own header
-/// decides which reader is used here.
+/// Reads a sound for the File Player or the Metronome. The original reads WAV, AIFF, FLAC and
+/// Ogg Vorbis itself and leaves MP3, WMA and the like to Windows (registerBasicFormats
+/// 0x1400ab750); so does the rebuild, with the file's own first bytes picking the reader and
+/// Windows' decoders also trying a WAV, FLAC or Ogg file the built-in readers can't take.
 pub fn load_audio(path: &Path) -> Result<Clip, String> {
-    let mut head = [0u8; 4];
-    std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).map_err(|e| e.to_string())?;
-    let (data, rate) = if &head == b"FORM" { read_aiff(&std::fs::read(path).map_err(|e| e.to_string())?)? } else { read_wav(path)? };
+    let or_windows = |r: Result<Samples, String>| r.or_else(|e| read_media(path).map_err(|_| e));
+    let (data, rate) = match sniff(path)? {
+        Format::Aiff => read_aiff(&std::fs::read(path).map_err(|e| e.to_string())?)?,
+        Format::Wav => or_windows(read_wav(path))?,
+        Format::Flac(at) => or_windows(read_flac(path, at))?,
+        Format::Ogg => or_windows(read_ogg(path))?,
+        Format::Other => read_media(path)?,
+    };
+    if data.is_empty() || !(rate.is_finite() && rate > 0.0) {
+        return Err("the file holds no sound".into());
+    }
     Ok(clip(data, rate))
 }
 
-fn read_wav(path: &Path) -> Result<(Vec<Vec<f32>>, f64), String> {
+fn read_wav(path: &Path) -> Result<Samples, String> {
     let mut r = hound::WavReader::open(path).map_err(|e| e.to_string())?;
     let spec = r.spec();
     let ch = (spec.channels as usize).max(1);
@@ -559,10 +572,7 @@ impl Builtin {
                 s.sync.store(sync, Relaxed);
                 let f = e.get("file").unwrap_or_default().to_string();
                 if !f.is_empty() {
-                    if let Err(m) = self.load_file(Path::new(&f)) {
-                        self.file = f;
-                        self.error = Some(("File Player Error".into(), m));
-                    }
+                    self.open_file(Path::new(&f));
                 }
             }
             Kind::Recorder => {
@@ -610,6 +620,15 @@ impl Builtin {
         self.send_clip(0, Some(clip))?;
         self.file = path.display().to_string();
         Ok(())
+    }
+
+    /// Gives the File Player a sound from a stored patch or a drop: one that can't be read stays
+    /// named in its file box, and the reason is shown.
+    pub fn open_file(&mut self, path: &Path) {
+        if let Err(m) = self.load_file(path) {
+            self.file = path.display().to_string();
+            self.error = Some(("File Player Error".into(), m));
+        }
     }
 
     /// Sets the Metronome's accent (0) or click (1) sound; `None` goes back to the beep.

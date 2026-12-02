@@ -16,6 +16,9 @@ cpal = "0.15"
 rtrb = "0.3"
 roxmltree = "0.20"
 hound = "3.5"
+# FLAC and Ogg Vorbis, the original's other built-in sound formats (registerBasicFormats 0x1400ab750).
+claxon = "0.4"
+lewton = "0.10"
 midir = "0.10"
 rfd = { version = "0.15", default-features = false }
 serde = { version = "1", features = ["derive"] }

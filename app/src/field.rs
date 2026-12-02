@@ -8,6 +8,7 @@ use crate::graph::{Graph, Node, NodeKind};
 use crate::plugins::PluginInfo;
 use crate::widgets::{bold, button, button_face, font, scrollbar, text_at, text_fit, text_w};
 use egui::*;
+use std::path::PathBuf;
 
 pub const TITLE_FONT: f32 = 13.0;
 pub const LABEL_FONT: f32 = 12.0;
@@ -36,6 +37,8 @@ pub enum Action {
     UserPresets(u32),
     /// A box got a new name of the person's choosing.
     Renamed,
+    /// Plugin or sound files let go over the field, and where (field position).
+    FilesDropped(Vec<PathBuf>, Pos2),
 }
 
 #[derive(Clone, Copy)]
@@ -240,6 +243,23 @@ fn paint_cable(p: &Painter, pts: Vec<Pos2>, col: Color32, selected: bool) {
     }
 }
 
+/// Where the pointer is now, in the main window's points. Windows hands over dropped files
+/// without the spot they were let go at, but the pointer is still there when they arrive; while
+/// a drag from another program goes on, the window gets no pointer moves of its own.
+pub(crate) fn pointer_now(ctx: &Context) -> Option<Pos2> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let hwnd = crate::subwin::main_hwnd();
+    let mut p = POINT { x: 0, y: 0 };
+    if hwnd != 0 && unsafe { GetCursorPos(&mut p) != 0 && ScreenToClient(hwnd as _, &mut p) != 0 } {
+        let ppp = ctx.pixels_per_point();
+        Some(pos2(p.x as f32 / ppp, p.y as f32 / ppp))
+    } else {
+        ctx.input(|i| i.pointer.latest_pos())
+    }
+}
+
 /// Adds a press to the history and returns how many presses in a row it makes (0x1401b4ae0).
 /// Each earlier press must be within its time window and under 8 px away, with the same button
 /// and on the same surface (the field, or a menu or window over it); the first one that isn't
@@ -440,6 +460,18 @@ impl Field {
                 }
                 Event::Key { key: Key::Escape, pressed: true, .. } | Event::WindowFocused(false) => self.close_popups(),
                 _ => {}
+            }
+        }
+
+        // Files let go over the field (isInterestedInFileDrag 0x140079360, filesDropped
+        // 0x140079a10) go where they land, in whole field pixels like the add menu's boxes.
+        let dropped: Vec<PathBuf> = fu.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if crate::app::file_drop::wanted(&dropped) && !crate::subwin::modal() {
+            let at = pointer_now(fu.ctx()).unwrap_or(screen_view.min + Vec2::splat(EDGE_SPACE));
+            let on_field = screen_view.contains(at)
+                && fu.ctx().layer_id_at(at).is_none_or(|l| l == field_layer || l == ui.layer_id() || l.order == Order::Tooltip);
+            if on_field {
+                act.push(Action::FilesDropped(dropped, ((from_screen * at) - origin).to_pos2().floor()));
             }
         }
 

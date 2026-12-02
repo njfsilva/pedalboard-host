@@ -33,6 +33,7 @@ app/
 └── src/
     ├── main.rs           # entry point, fonts, 1 ms timer precision
     ├── app.rs            # main application state and patch handling
+    ├── app/file_drop.rs  # files dropped on the board and the main window
     ├── field.rs          # plugin canvas: boxes, pins and cables
     ├── graph.rs          # processing graph and the precompiled plan
     ├── bars.rs           # menu bar and bottom transport bar
@@ -42,6 +43,7 @@ app/
     ├── app_mappings/     # mapping editor and keyboard shortcut handling
     ├── subwin.rs         # desktop dialogs, prompts and drop-down lists
     ├── builtins.rs       # built-in processors (+ builtins/view.rs for their controls)
+    ├── builtins/sound_files.rs # FLAC, Ogg Vorbis and Windows media decoding
     ├── engine/           # audio engine: asio.rs, wasapi.rs, mixed.rs (ASIO + WASAPI),
     │                     #   bridge.rs (cross-device resampling), latency.rs
     ├── plugins/          # VST2 (vst2.rs), VST3 (vst3/), plugin editor windows
@@ -68,7 +70,8 @@ See [How the audio engine works](audio.md#how-the-audio-engine-works) for the au
 - Requests **1 ms timer precision** (`timeBeginPeriod(1)`) and opts out of Windows 11 power throttling. Without this, plugin GUIs that pace themselves with timers drop from about 49 fps to about 13 fps.
 - VST2 editors get an idle call every 10 ms from a dedicated ticker thread.
 - Vsync is off because plugin windows share the main window's thread.
-- The plugin scanner runs each file in a separate process, so a plugin that crashes during a scan can't take the host down.
+- The plugin scanner runs each file in a separate process, so a plugin that crashes during a scan can't take the host down. Plugin files dropped on the board are examined the same way.
+- Sound files are decoded completely into memory when they're loaded, so playback never reads from the disk. Windows' media decoders are loaded only when a file needs them, on a thread of their own, so the host still starts on Windows editions without them.
 - A watchdog writes a note and a memory snapshot if the window stops responding for 5 s or the program crashes.
 
 ### Fidelity to the original

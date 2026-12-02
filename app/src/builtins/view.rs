@@ -286,11 +286,12 @@ fn parse_num(t: &str) -> f32 {
     (1..=t.len()).rev().filter(|&n| t.is_char_boundary(n)).find_map(|n| t[..n].parse::<f32>().ok().filter(|v| v.is_finite())).unwrap_or(0.0)
 }
 
-/// The open dialog offers the original's wildcard "*.wav;*.aif" (0x1402813a0); saving stays WAV,
-/// the only format the Recorder writes.
+/// The open dialog offers the original's wildcard "*.wav;*.aif" (0x1402813a0) first, then every
+/// kind the File Player and Metronome read (the rebuild's own); saving stays WAV, the only format
+/// the Recorder writes.
 fn wav_dialog(current: &str, open: bool) -> rfd::FileDialog {
     let d = rfd::FileDialog::new();
-    let d = if open { d.add_filter("*.wav;*.aif", &["wav", "aif"]) } else { d.add_filter("WAV file", &["wav"]) };
+    let d = if open { d.add_filter("*.wav;*.aif", &["wav", "aif"]).add_filter("All sound files", &SOUND_TYPES) } else { d.add_filter("WAV file", &["wav"]) };
     match Path::new(current).parent().filter(|p| p.is_dir()) {
         Some(dir) => d.set_directory(dir),
         None => d,
