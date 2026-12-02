@@ -1,0 +1,103 @@
+name: Build
+
+# Every push to main and every pull request runs the tests and builds the
+# release. Pushing a version tag (for example 0.6-alpha) also publishes a
+# GitHub Release with the packaged executable.
+on:
+  push:
+    branches: [main]
+    tags: ["*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      # `rust-src-dir` makes the action read the pinned toolchain from
+      # app/rust-toolchain.toml and cache the crate's build directory.
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          rust-src-dir: app
+          build-warnings: ""
+      - name: Run tests
+        working-directory: app
+        run: cargo test --locked
+
+  build:
+    name: Build release
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          rust-src-dir: app
+          build-warnings: ""
+      - name: Build
+        working-directory: app
+        run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $env:GITHUB_REF_NAME
+          } else {
+            "0.0.0-$($env:GITHUB_SHA.Substring(0, 7))"
+          }
+          $name = "pedalhost-$version-windows-x64"
+          $dir = "dist/$name"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item app/target/release/pedalhost.exe $dir
+          Copy-Item README.md, LICENSE $dir
+          Compress-Archive -Path "$dir/*" -DestinationPath "$dir.zip"
+          $hash = (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "$dir.zip.sha256" -Value "$hash  $name.zip"
+          "asset=$dir.zip" >> $env:GITHUB_ENV
+          "checksum=$dir.zip.sha256" >> $env:GITHUB_ENV
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: pedalhost-windows-x64
+          path: |
+            ${{ env.asset }}
+            ${{ env.checksum }}
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download package
+        uses: actions/download-artifact@v4
+        with:
+          name: pedalhost-windows-x64
+          path: release
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true
+          # Tags marked alpha, beta or rc become pre-releases.
+          prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}

@@ -12,6 +12,7 @@ Desktop.ini
 .DS_Store
 
 # Craft Anything workspace files (reverse-engineering notes, logs and check runs)
+/dist/
 /craft.json
 /feed.json
 /questions.json

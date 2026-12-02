@@ -10,6 +10,23 @@ cargo test
 
 The **`stable-x86_64-pc-windows-gnu`** toolchain is pinned in `app/rust-toolchain.toml`, so `rustup` installs it automatically. Debug builds are also compiled with optimisation (`opt-level = 2`) so the audio path stays fast during development.
 
+## Continuous integration and releases
+
+[`.github/workflows/build.yml`](../.github/workflows/build.yml) runs on every push to `main`, every pull request and on demand:
+
+1. **Test**: `cargo test --locked` with the pinned toolchain.
+2. **Build release**: `cargo build --release --locked`, then packages `pedalhost.exe` with the README and licence as `pedalhost-<version>-windows-x64.zip`, plus a SHA-256 checksum. Both are uploaded as a build artifact.
+3. **Publish release** (tags only): creates a GitHub Release with the zip and checksum, and release notes from the commits since the previous tag.
+
+To publish, push a version tag. Tags containing `alpha`, `beta` or `rc` are marked as pre-releases:
+
+```powershell
+git tag 0.6-alpha
+git push origin 0.6-alpha
+```
+
+The executable needs no extra DLLs: it links only against Windows system libraries. Releases aren't code-signed, so Windows SmartScreen may warn the first time a new build is downloaded.
+
 ## Command line
 
 ```text
