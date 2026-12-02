@@ -8,7 +8,7 @@ cargo build --release   # writes app/target/release/pedalhost.exe
 cargo test
 ```
 
-The **`stable-x86_64-pc-windows-gnu`** toolchain is pinned in `app/rust-toolchain.toml`, so `rustup` installs it automatically. Debug builds are also compiled with optimisation (`opt-level = 2`) so the audio path stays fast during development.
+The **`stable-x86_64-pc-windows-gnu`** toolchain is pinned in `app/rust-toolchain.toml`. Install it once with `rustup toolchain install stable-gnu`; from then on `rustup` uses it automatically. (rustup 1.29 only accepts a target-qualified channel from the toolchain file once that toolchain is installed.) Debug builds are also compiled with optimisation (`opt-level = 2`) so the audio path stays fast during development.
 
 ## Continuous integration and releases
 

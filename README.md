@@ -53,7 +53,7 @@ Pedalboard Host is a modern rebuild of **Pedalboard2 v2.09 (64-bit)**, the JUCE-
 ### Requirements
 
 - Windows 10/11 x64
-- [Rust](https://rustup.rs/) with the **`stable-x86_64-pc-windows-gnu`** toolchain. This is pinned in `app/rust-toolchain.toml`, so `rustup` installs it automatically.
+- [Rust](https://rustup.rs/) with the **`stable-x86_64-pc-windows-gnu`** toolchain: run `rustup toolchain install stable-gnu` once. The toolchain is pinned in `app/rust-toolchain.toml`, and `rustup` uses it automatically from then on.
 - An ASIO driver (recommended) or any WASAPI audio device
 
 ### Build
