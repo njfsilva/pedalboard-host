@@ -1107,6 +1107,14 @@ mod tests {
         }
     }
 
+    /// Whether a tick is waiting for this thread, leaving it in the queue.
+    fn tick_waiting() -> bool {
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, null_mut(), WM_TICK, WM_TICK, PM_NOREMOVE) != 0
+        }
+    }
+
     #[test]
     fn ticks_arrive_every_period_and_never_pile_up() {
         use std::cell::Cell;
@@ -1115,10 +1123,19 @@ mod tests {
         let ticks = Rc::new(Cell::new(0u32));
         let t = ticks.clone();
         win.set_timer(10, Box::new(move || t.set(t.get() + 1)));
-        // A window too busy to take its ticks for 200 ms finds one waiting, not twenty.
+        // The ticker is a thread of its own, so wait for its first tick rather than assuming
+        // it runs within a fixed time (a loaded CI runner can hold it back).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !tick_waiting() {
+            assert!(Instant::now() < deadline, "no tick arrived in five seconds");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // A window too busy to take its ticks for 200 ms finds one waiting, not twenty. The
+        // ticker may add one more only after its 300 ms repost, if a modal loop swallowed the
+        // first, so allow for that one repeat.
         std::thread::sleep(Duration::from_millis(200));
         drain();
-        assert_eq!(ticks.get(), 1);
+        assert!((1..=2).contains(&ticks.get()), "{} ticks were waiting", ticks.get());
         // Taken as they come, a tick arrives every 10 ms (Windows' own timer gives about 64 a second).
         ticks.set(0);
         let end = Instant::now() + Duration::from_secs(1);
