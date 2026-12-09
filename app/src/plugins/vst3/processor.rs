@@ -5,7 +5,6 @@ use super::com::*;
 use super::host::{EventList, ParamChanges, Shared};
 use super::{Instance, MIDI_CTRLS};
 use crate::engine::{MidiEvent, ProcessArgs, Processor, MIDI_CAP};
-use std::ptr::null_mut;
 use std::sync::Arc;
 
 pub struct V3Proc {
@@ -21,6 +20,7 @@ pub struct V3Proc {
     params_in: Box<ParamChanges>,
     params_out: Box<ParamChanges>,
     events: Box<EventList>,
+    events_out: Box<EventList>,
     ctx: ProcessContext,
     shared: Arc<Shared>,
     to_ui: rtrb::Producer<(u32, f64)>,
@@ -73,6 +73,7 @@ impl V3Proc {
             params_in: ParamChanges::new(queues),
             params_out: ParamChanges::new(queues),
             events: EventList::new(MIDI_CAP),
+            events_out: EventList::new(MIDI_CAP),
             ctx: ProcessContext::default(),
             shared,
             to_ui,
@@ -175,6 +176,7 @@ impl Processor for V3Proc {
             self.params_in.add(id, 0, v);
         }
         self.events.clear();
+        self.events_out.clear();
         for ev in a.midi_in {
             self.midi(ev, n);
         }
@@ -206,7 +208,7 @@ impl Processor for V3Proc {
             in_params: self.params_in.ptr(),
             out_params: self.params_out.ptr(),
             in_events: self.events.ptr(),
-            out_events: null_mut(),
+            out_events: self.events_out.ptr(),
             context: &mut self.ctx,
         };
         let p = &self.inst.processor;
@@ -219,6 +221,37 @@ impl Processor for V3Proc {
         for i in main_out..a.outputs.len() {
             a.output(i).fill(0.0);
         }
+    }
+
+    fn drain_midi(&mut self, out: &mut [MidiEvent]) -> usize {
+        let mut n = 0;
+        for e in self.events_out.events() {
+            if n >= out.len() {
+                break;
+            }
+            let frame = e.sample_offset.max(0) as u32;
+            let (status, d1, d2) = unsafe {
+                match e.kind {
+                    EVENT_NOTE_ON => {
+                        let b = e.body.note_on;
+                        (0x90 | (b.channel as u8 & 0x0F), b.pitch as u8 & 0x7F, (b.velocity * 127.0).round().clamp(0.0, 127.0) as u8)
+                    }
+                    EVENT_NOTE_OFF => {
+                        let b = e.body.note_off;
+                        (0x80 | (b.channel as u8 & 0x0F), b.pitch as u8 & 0x7F, (b.velocity * 127.0).round().clamp(0.0, 127.0) as u8)
+                    }
+                    EVENT_POLY_PRESSURE => {
+                        let b = e.body.poly;
+                        (0xA0 | (b.channel as u8 & 0x0F), b.pitch as u8 & 0x7F, (b.pressure * 127.0).round().clamp(0.0, 127.0) as u8)
+                    }
+                    _ => continue,
+                }
+            };
+            out[n] = MidiEvent { frame, len: 3, data: [status, d1, d2] };
+            n += 1;
+        }
+        self.events_out.clear();
+        n
     }
 
     fn set_parameter(&mut self, index: i32, value: f32) {

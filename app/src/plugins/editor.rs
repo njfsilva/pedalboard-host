@@ -415,6 +415,16 @@ impl EditorWindow {
         unsafe { std::mem::take(&mut (*self.st).bar.events) }
     }
 
+    pub fn place(&self, x: i32, y: i32) {
+        unsafe { SetWindowPos(self.hwnd, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+
+    pub fn origin(&self) -> (i32, i32) {
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe { GetWindowRect(self.hwnd, &mut r) };
+        (r.left, r.top)
+    }
+
     pub fn show(&self) {
         unsafe {
             ShowWindow(self.hwnd, SW_SHOWNORMAL);

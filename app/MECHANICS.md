@@ -241,7 +241,7 @@ MIDI and OSC mappings address parameters by number, so the order matters. Button
 
 ### Saved settings
 
-Each built-in saves one XML element; switches are written "1" or "0". Missing numbers read as 0 and missing switches as off, except as noted. Attributes the rebuild doesn't use (editor window bounds editorX/Y/W/H, the Looper's soundFile) are kept and written back unchanged.
+Each built-in saves one XML element; switches are written "1" or "0". Missing numbers read as 0 and missing switches as off, except as noted. Attributes the rebuild doesn't use (editor window bounds editorX/Y/W/H) are kept and written back unchanged. The Looper's soundFile is written and reopened; see the section at the end.
 
 | Element | Attributes | setState (vtable slot 32, offset 0x100) |
 |---|---|---|
@@ -294,7 +294,7 @@ Control sizes: each built-in's getSize is the last entry (offset 0x138) of its v
 Differences in the rebuild:
 
 - The original metronome assumes 44.1 kHz. The rebuild uses the device's real sample rate, so the pitch stays right at any rate.
-- The rebuild's Looper keeps its loop in memory, allocated before playback so the audio thread never allocates or waits on the disk. It caps a loop at 120 s (the rebuild's own limit); reaching the cap ends the take with the original's out-of-memory message ("Looper Error" / "Not enough memory to continue. Recording stopped."). The original streams each take to disk with no fixed cap. The rebuild keeps the soundFile attribute in the patch but doesn't write or reload the loop audio, so a loop lasts until the program closes.
+- The rebuild's Looper keeps its loop in memory, allocated before playback so the audio thread never allocates or waits on the disk. It caps a loop at 120 s (the rebuild's own limit); reaching the cap ends the take with the original's out-of-memory message ("Looper Error" / "Not enough memory to continue. Recording stopped."). The original streams each take to disk with no fixed cap. The rebuild also writes the take as a WAV and reopens it from soundFile; see the section at the end.
 - With Auto-play, the original begins the new loop's fade-in at sample 0 of the block in which the take ends. The rebuild begins it at the sample where the take ended, so no part of that block plays twice.
 - Stop After Bar uses 64-bit counters and a "> numerator" test instead of 32-bit floats and "== numerator + 1", so long bars don't drift.
 - Bar values (Metronome and Looper) are kept between 1 and 32.
@@ -381,7 +381,7 @@ Bounds are (x, y, width, height) in the control's own space, which is w × h.
   - The slider (ParamSlider 0x1400f6a10, vtable 0x14041d448) is a bar from 0 to 1. Its text can't be typed into, and it ignores the mouse wheel, so the wheel scrolls the list. It shows the processor's own text for the value (0x1400f6b90) and sends changes as they happen (0x1400f6b10).
   - The bar is 0xFFBBBBFF from JUCE's colour table (0x140424680), drawn as (194, 194, 255) idle and (154, 154, 203) under the mouse or while dragging.
 - Differences in the rebuild:
-  - Built-in and generic editors open as separate desktop windows owned by the main window. In `--screenshot` mode they are drawn inside it. The rebuild preserves a built-in processor's saved editorX/Y/W/H values but does not restore editor positions or reopen editors when loading a patch.
+  - Built-in and generic editors open as separate desktop windows owned by the main window. In `--screenshot` mode they are drawn inside it. Opening a patch reopens editors that were open, and a plugin window is put back at uiLastX/uiLastY. A built-in processor's saved editorX/Y/W/H values are kept and written back, but are not used to place its window.
   - VST2 plugins that give an empty parameter name show "Parameter N" instead of "Unnamed".
   - The original's editors poll their processor on timers (60 ms for built-in editors, 100 ms for generic editor rows). The rebuild redraws the whole window every 33 ms while audio runs, so values show at least as quickly.
 
@@ -799,5 +799,19 @@ These are new in the rebuild and are not taken from the original.
     - Idle calls carry on when the plugin makes no window of its own, so a window it makes later is still picked up.
     - A size Windows won't give the window (smaller than its title bar allows, for example) is asked for once, not at every size check.
     - The window's frame is measured on the window itself, so the plugin's area is right at any display scaling.
-    - Not carried over: the key hook (the rebuild's plugin windows have no shortcuts for the keys to reach), the "Opening VST UI" log line, the saved window position, and closing and reopening the editor when its window is hidden and shown (closing the window closes the editor).
+    - Not carried over: the key hook (the rebuild's plugin windows have no shortcuts for the keys to reach), the "Opening VST UI" log line, and closing and reopening the editor when its window is hidden and shown (closing the window closes the editor). Editor position is saved (see the section below).
   - **The main window doesn't wait for the screen refresh (vsync off).** Plugin windows share its thread, and in one measurement waiting for the refresh held that thread for 31 ms a frame.
+
+## MIDI between plugins, OSC notes, loops on disk
+
+- MIDI channel filter (BypassableInstance::processBlock): channel 0 is Omni. A set channel keeps channel messages on that channel only (1-16). System messages (status at least 0xF0) pass only on Omni, because JUCE's getChannel returns 0 for them.
+- Override plugin's default MIDI behaviour (enableMidiForNode 0x14007a740, getMidiEnabledForNode 0x14007a8c0): checked removes the cable from Midi Input's param pin to the box; unchecked adds it. Mappings still apply either way.
+- MIDI from one plugin into another: a param-pin cable whose source is not Midi Input carries the MIDI that plugin produced in the block. VST2 plugins hand it back through audioMasterProcessEvents (opcode 8). VST3 plugins hand note on, note off and poly pressure back through the output event list. The audio thread copies into a buffer reserved at prepare time; it does not allocate.
+- OSC mappings (save 0x140058ef0): parameter is the plugin parameter, parameterIndex is which float in the message (0-based, floats only). Older rebuild files that stored the plugin parameter in parameterIndex still load.
+- MIDI over OSC (OscMappingManager::messageReceived): an address saved as the FILTER's oscMIDIAddress (0x140410060) turns a matching message into MIDI. A MIDI argument uses bytes 1-3 (port is byte 0). Otherwise three ints, otherwise three floats cast to ints. The result is filtered by the plugin's MIDI channel. A blank address means none.
+- Editor memory (createNodeXml; strings windowOpen / uiLastX / uiLastY at 0x140410028): a patch remembers which editors were open and, for a plugin window, where it sat. Opening the patch opens them again.
+- Looper sound file (getStateInformation sets soundFile, setStateInformation calls setFile): a take is written as 16-bit stereo WAV at the device rate, on a side thread, and reopened from soundFile. If no file was picked, one is created under the settings folder. A new take still stops at 120 seconds (the rebuild's own limit).
+- Recent sound files: the file row's menu lists them, or "(no recently selected files)" (string 0x140424478). The original's list length was not found in the program text, so this keeps 10 (estimated).
+- Test tone: the Audio Settings Test button plays a tone on the running output. The dialog text "Testing:" is at 0x14041c738; the oscillator constants were not in that function, so 440 Hz for half a second at 0.2 is estimated.
+- Current IP Address: About shows the address this computer would use to reach the network, prefixed "Current IP Address: " (string 0x1402829c8).
+- DirectSound is not carried over. The original's audio selector offered it; this program uses ASIO and Windows audio (WASAPI), which is the modern replacement.

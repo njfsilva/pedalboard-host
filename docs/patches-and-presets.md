@@ -2,7 +2,7 @@
 
 Pedalboard Host separates **patches** from **presets**:
 
-- A patch (`.pdl`) is a complete board state, including its processors, connections, names and tempo. A `.pdl` file can contain multiple patches.
+- A patch (`.pdl`) is a complete board state, including its processors, connections, names and tempo. It also remembers which editors were open. Opening the patch opens them again, and a plugin window is put back where it was. A `.pdl` file can contain multiple patches.
 - A preset stores one processor's sound or settings. Plugin presets use `.fxp` files and are kept in a library organised by plugin.
 
 ## Open a patch file

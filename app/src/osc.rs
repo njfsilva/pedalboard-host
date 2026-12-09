@@ -23,6 +23,8 @@ pub enum Arg {
     False,
     Nil,
     Impulse,
+    /// OSC MIDI: port, status, data1, data2.
+    Midi([u8; 4]),
 }
 
 impl Arg {
@@ -71,9 +73,17 @@ impl Server {
                     let mut msgs = Vec::new();
                     parse_packet(&buf[..n], &mut msgs, 0);
                     for m in msgs {
-                        if let Some(v) = m.args.iter().find_map(|a| a.value()) {
-                            if let Ok(mut p) = to_audio.lock() {
-                                let _ = p.push(OscEvent { hash: osc_hash(&m.address), value: v });
+                        if let Ok(mut p) = to_audio.lock() {
+                            let hash = osc_hash(&m.address);
+                            let mut index = 0u16;
+                            for a in &m.args {
+                                if let Arg::F(v) = a {
+                                    let _ = p.push(OscEvent::float(hash, index, *v));
+                                    index = index.saturating_add(1);
+                                }
+                            }
+                            if let Some(bytes) = midi_bytes(&m) {
+                                let _ = p.push(OscEvent::midi(hash, bytes));
                             }
                         }
                         let _ = to_ui.send(Incoming::Osc { address: m.address, tags: m.tags, args: m.args, received: std::time::Instant::now() });
@@ -145,7 +155,8 @@ fn parse_message(b: &[u8]) -> Option<Message> {
     let mut args = Vec::new();
     for t in tags.chars().skip(1) {
         let a = match t {
-            'i' | 'c' | 'r' | 'm' => Arg::I(i32::from_be_bytes(read4(b, &mut pos)?)),
+            'i' | 'c' | 'r' => Arg::I(i32::from_be_bytes(read4(b, &mut pos)?)),
+            'm' => Arg::Midi(read4(b, &mut pos)?),
             'f' => Arg::F(f32::from_be_bytes(read4(b, &mut pos)?)),
             'h' | 't' => Arg::H(i64::from_be_bytes(read8(b, &mut pos)?)),
             'd' => Arg::D(f64::from_be_bytes(read8(b, &mut pos)?)),
@@ -166,4 +177,42 @@ fn parse_message(b: &[u8]) -> Option<Message> {
         args.push(a);
     }
     Some(Message { address, tags: tags[1..].to_string(), args })
+}
+
+/// MIDI carried by an OSC message, as OscMappingManager::messageReceived builds it: a MIDI
+/// argument's status and data bytes, else three ints, else three floats cast to ints.
+pub fn midi_bytes(m: &Message) -> Option<[u8; 3]> {
+    if let Some(Arg::Midi(b)) = m.args.iter().find(|a| matches!(a, Arg::Midi(_))) {
+        return midi3(b[1], b[2], b[3]);
+    }
+    let ints: Vec<i32> = m.args.iter().filter_map(|a| if let Arg::I(v) = a { Some(*v) } else { None }).collect();
+    if ints.len() > 2 {
+        return midi3(ints[0] as u8, ints[1] as u8, ints[2] as u8);
+    }
+    let floats: Vec<f32> = m.args.iter().filter_map(|a| if let Arg::F(v) = a { Some(*v) } else { None }).collect();
+    if floats.len() > 2 {
+        return midi3(floats[0] as i32 as u8, floats[1] as i32 as u8, floats[2] as i32 as u8);
+    }
+    None
+}
+
+fn midi3(a: u8, b: u8, c: u8) -> Option<[u8; 3]> {
+    (a >= 0x80).then_some([a, b, c])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midi_over_osc_prefers_a_midi_argument_then_three_ints_then_three_floats() {
+        let midi = Message { address: "/n".into(), tags: "m".into(), args: vec![Arg::Midi([0, 0x90, 60, 100])] };
+        assert_eq!(midi_bytes(&midi), Some([0x90, 60, 100]));
+        let ints = Message { address: "/n".into(), tags: "iii".into(), args: vec![Arg::I(0x80), Arg::I(40), Arg::I(20)] };
+        assert_eq!(midi_bytes(&ints), Some([0x80, 40, 20]));
+        let floats = Message { address: "/n".into(), tags: "fff".into(), args: vec![Arg::F(144.0), Arg::F(60.9), Arg::F(100.2)] };
+        assert_eq!(midi_bytes(&floats), Some([144, 60, 100]));
+        let short = Message { address: "/n".into(), tags: "f".into(), args: vec![Arg::F(0.5)] };
+        assert_eq!(midi_bytes(&short), None);
+    }
 }

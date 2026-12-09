@@ -80,7 +80,7 @@ impl Kind {
             Kind::FilePlayer => &["file", "looping", "syncToMainTransport", "loop", "sync"],
             Kind::Recorder => &["file", "syncToMainTransport", "sync"],
             Kind::Metronome => &["syncToMainTransport", "numerator", "denominator", "accentFile", "clickFile", "sync"],
-            Kind::Looper => &["syncToMainTransport", "stopAfterBar", "autoPlay", "barNumerator", "barDenominator", "inputLevel", "loopLevel"],
+            Kind::Looper => &["syncToMainTransport", "stopAfterBar", "autoPlay", "barNumerator", "barDenominator", "inputLevel", "loopLevel", "soundFile"],
             Kind::VuMeter => &[],
         }
     }
@@ -478,7 +478,13 @@ pub fn create(kind: Kind) -> (Builtin, Box<dyn Processor>) {
                 coef: 0.0,
             })
         }
-        Kind::Looper => Box::new(LooperProc::new(sh)),
+        Kind::Looper => {
+            let (tx, rx) = rtrb::RingBuffer::new(48000 * 2 * 8);
+            let (load_tx, load_rx) = rtrb::RingBuffer::new(4);
+            b.rec_cons = Some(rx);
+            b.clip_tx = Some(load_tx);
+            Box::new(LooperProc::new(sh, tx, load_rx))
+        }
     };
     (b, p)
 }
@@ -544,6 +550,7 @@ impl Builtin {
                 e.set("barDenominator", s.den.load(Relaxed));
                 e.set("inputLevel", getf(&s.level));
                 e.set("loopLevel", getf(&s.level2));
+                e.set("soundFile", &self.file);
             }
             Kind::VuMeter => {}
         }
@@ -600,6 +607,13 @@ impl Builtin {
                 s.den.store(bar("barDenominator"), Relaxed);
                 setf(&s.level, e.get_f("inputLevel", 0.5) as f32);
                 setf(&s.level2, e.get_f("loopLevel", 0.5) as f32);
+                let f = e.get("soundFile").unwrap_or_default().to_string();
+                if !f.is_empty() {
+                    if let Err(m) = self.load_loop(Path::new(&f)) {
+                        self.file = f;
+                        self.error = Some(("Looper Error".into(), m));
+                    }
+                }
             }
             Kind::VuMeter => {}
         }
@@ -612,6 +626,14 @@ impl Builtin {
         if let Some(old) = std::mem::replace(&mut self.clips[slot], clip) {
             self.retired.push(old);
         }
+        Ok(())
+    }
+
+    /// Opens a loop recording into the Looper and remembers its path as soundFile.
+    pub fn load_loop(&mut self, path: &Path) -> Result<(), String> {
+        let clip = Arc::new(load_audio(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?);
+        self.send_clip(0, Some(clip))?;
+        self.file = path.display().to_string();
         Ok(())
     }
 
@@ -729,6 +751,20 @@ impl Builtin {
             Kind::Looper => {
                 if self.sh.error.swap(0, Relaxed) == LOOPER_OUT_OF_MEMORY {
                     self.error = Some(("Looper Error".into(), "Not enough memory to continue. Recording stopped.".into()));
+                }
+                let want = self.sh.record.load(Relaxed);
+                if want && self.rec_thread.is_none() {
+                    if self.file.is_empty() {
+                        let dir = crate::settings::dir().join("Loops");
+                        let _ = std::fs::create_dir_all(&dir);
+                        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                        self.file = dir.join(format!("loop-{stamp}.wav")).display().to_string();
+                    }
+                    if let Err(m) = self.start_writer(sample_rate) {
+                        self.error = Some(("Looper Error".into(), m));
+                    }
+                } else if !want && self.rec_thread.is_some() {
+                    self.stop_writer();
                 }
             }
             _ => {}
@@ -1077,6 +1113,10 @@ const XFADE: usize = 128;
 struct LooperProc {
     sh: Arc<Shared>,
     buf: [Vec<f32>; 2],
+    /// A loop opened from disk. Playback reads this until a new take replaces it.
+    loaded: Option<Arc<Clip>>,
+    load_rx: rtrb::Consumer<ClipMsg>,
+    disk_tx: rtrb::Producer<f32>,
     len: usize,
     pos: usize,
     sr: f64,
@@ -1116,10 +1156,13 @@ fn store_bin(s: &Shared, wn: &mut usize, acc: &mut [f32; 4], fill: &mut usize) {
 }
 
 impl LooperProc {
-    fn new(sh: Arc<Shared>) -> LooperProc {
+    fn new(sh: Arc<Shared>, disk_tx: rtrb::Producer<f32>, load_rx: rtrb::Consumer<ClipMsg>) -> LooperProc {
         LooperProc {
             sh,
             buf: [Vec::new(), Vec::new()],
+            loaded: None,
+            load_rx,
+            disk_tx,
             len: 0,
             pos: 0,
             sr: 44100.0,
@@ -1161,6 +1204,14 @@ impl Processor for LooperProc {
         let s = &self.sh;
         let n = a.frames;
         let cap = self.buf[0].len();
+        while let Ok((_, clip)) = self.load_rx.pop() {
+            if let Some(c) = &clip {
+                self.len = c.frames.min(cap.max(c.frames));
+                self.pos = 0;
+                s.len.store(self.len as u64, Relaxed);
+            }
+            self.loaded = clip;
+        }
         if s.rtz.swap(false, Relaxed) {
             self.pos = 0;
         }
@@ -1174,6 +1225,7 @@ impl Processor for LooperProc {
             // A new take: counters to zero, the 128 samples before it become the pre-roll, and
             // the loop stops playing.
             self.recording = true;
+            self.loaded = None;
             self.len = 0;
             self.pos = 0;
             self.remaining = 0.0;
@@ -1234,6 +1286,10 @@ impl Processor for LooperProc {
                     if self.len < cap {
                         self.buf[0][self.len] = x[0];
                         self.buf[1][self.len] = x[1];
+                        if s.writing.load(Relaxed) {
+                            let _ = self.disk_tx.push(x[0]);
+                            let _ = self.disk_tx.push(x[1]);
+                        }
                         self.len += 1;
                         add_sample(&mut self.wacc, x[0], x[1]);
                         self.wfill += 1;
@@ -1270,7 +1326,13 @@ impl Processor for LooperProc {
                 let g = if k >= ramp.0 { loop_gain * (k - ramp.0) as f32 / ramp.1 as f32 } else { loop_gain };
                 let e = self.len - 1 - j;
                 for ch in 0..2 {
-                    let mut v = self.buf[ch][j] * g;
+                    let raw = if let Some(c) = &self.loaded {
+                        let lane = &c.data[ch.min(c.data.len() - 1)];
+                        lane.get(j).copied().unwrap_or(0.0)
+                    } else {
+                        self.buf[ch][j]
+                    };
+                    let mut v = raw * g;
                     if self.post_count == -1 && j < XFADE {
                         v += self.post[ch][j] * (1.0 - j as f32 / 128.0) * loop_gain;
                     }

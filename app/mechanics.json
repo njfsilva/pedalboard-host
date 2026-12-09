@@ -608,6 +608,17 @@
     {"name": "documentation opens in", "group": "help", "value": "the default browser", "source": "URL::launchInDefaultBrowser 0x14011d660 (ShellExecuteW, show mode 10)"},
     {"name": "documentation missing title in the original", "group": "help", "value": "Documentation Missing", "source": "string 0x140411350 (menu handler 0x1400391a0)"},
     {"name": "documentation missing message in the original", "group": "help", "value": "Could not find documentation/index.html", "source": "string 0x140411328 (menu handler 0x140039181)"},
-    {"name": "without the documentation page", "group": "help", "value": "the rebuild's own guide", "estimated": true}
+    {"name": "without the documentation page", "group": "help", "value": "the rebuild's own guide", "estimated": true},
+    {"name": "MIDI channel Omni", "group": "midi", "value": 0, "source": "BypassableInstance midiChannel default; FILTER MIDIChannel"},
+    {"name": "override MIDI disconnects Midi Input", "group": "midi", "value": true, "source": "enableMidiForNode 0x14007a740"},
+    {"name": "OSC mapping value index attribute", "group": "osc", "value": "parameterIndex", "source": "function 0x140058ef0"},
+    {"name": "OSC mapping plugin parameter attribute", "group": "osc", "value": "parameter", "source": "function 0x140058ef0"},
+    {"name": "OSC MIDI uses bytes", "group": "osc", "value": "1,2,3 of a MIDI argument, else 3 ints, else 3 floats", "source": "OscMappingManager::messageReceived"},
+    {"name": "recent sound files kept", "group": "files", "value": 10, "estimated": true},
+    {"name": "recent files empty text", "group": "files", "value": "(no recently selected files)", "source": "string 0x140424478"},
+    {"name": "test tone frequency", "group": "audio", "value": 440, "unit": "Hz", "estimated": true},
+    {"name": "test tone length", "group": "audio", "value": 0.5, "unit": "s", "estimated": true},
+    {"name": "looper writes", "group": "looper", "value": "16-bit stereo WAV", "source": "LooperProcessor::handleAsyncUpdate"},
+    {"name": "looper memory cap", "group": "looper", "value": 120, "unit": "s", "estimated": true}
   ]
 }

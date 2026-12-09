@@ -90,7 +90,7 @@ mod tests {
     use crate::engine::{GraphDesc, NodeCell, NodeDesc, MIDI_PIN};
 
     fn node(id: u32, kind: StepKind) -> NodeDesc {
-        NodeDesc { cell: NodeCell::new(id, None), kind, ins: 2, outs: 2 }
+        NodeDesc { cell: NodeCell::new(id, None), kind, ins: 2, outs: 2, midi_channel: 0, osc_midi: 0, has_osc_midi: false }
     }
 
     fn effect(samples: u32) -> NodeLatency {

@@ -658,6 +658,9 @@ impl EventList {
     pub fn clear(&mut self) {
         self.events.clear();
     }
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
     /// Never allocates: events past the capacity are dropped.
     pub fn push(&mut self, e: Event) {
         if self.events.len() < self.events.capacity() {

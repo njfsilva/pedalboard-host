@@ -51,6 +51,14 @@ pub struct Node {
     pub user_name: String,
     /// Library preset selected on this instance, and the program it was loaded over.
     pub user_preset: Option<(i32, String)>,
+    /// 0 = Omni. Saved as the FILTER's MIDIChannel (0x14002dafe).
+    pub midi_channel: u8,
+    /// Address that delivers MIDI notes over OSC. Empty means none. Saved as oscMIDIAddress.
+    pub osc_midi: String,
+    /// Last editor position and whether it was open (uiLastX/uiLastY/windowOpen, 0x14002d9e0).
+    pub ui_x: i32,
+    pub ui_y: i32,
+    pub window_open: bool,
 }
 
 impl Node {
@@ -321,7 +329,7 @@ impl Graph {
             MIDI_IN => (NodeKind::MidiIn, 0, 0),
             _ => (NodeKind::OscIn, 0, 0),
         };
-        Node { id, kind, info: internal_info(name, ins, outs), pos, cell: NodeCell::new(id, None), ins, outs, user_name: String::new(), user_preset: None }
+        Node { id, kind, info: internal_info(name, ins, outs), pos, cell: NodeCell::new(id, None), ins, outs, user_name: String::new(), user_preset: None, midi_channel: 0, osc_midi: String::new(), ui_x: 0, ui_y: 0, window_open: false }
     }
 
     /// Adds or removes the I/O boxes to match the Misc Settings toggles. Returns removed nodes.
@@ -345,7 +353,7 @@ impl Graph {
         let (b, mut p) = builtins::create(kind);
         p.prepare(ctx.sample_rate, ctx.block);
         let (ins, outs) = kind.io();
-        Node { id, kind: NodeKind::Builtin(b), info: internal_info(kind.name(), ins, outs), pos, cell: NodeCell::new(id, Some(p)), ins, outs, user_name: String::new(), user_preset: None }
+        Node { id, kind: NodeKind::Builtin(b), info: internal_info(kind.name(), ins, outs), pos, cell: NodeCell::new(id, Some(p)), ins, outs, user_name: String::new(), user_preset: None, midi_channel: 0, osc_midi: String::new(), ui_x: 0, ui_y: 0, window_open: false }
     }
 
     fn plugin_node(id: u32, info: &PluginInfo, pos: Pos2, ctx: &Ctx) -> Result<Node, String> {
@@ -354,7 +362,7 @@ impl Graph {
         let mut info = info.clone();
         info.num_inputs = l.ins as u32;
         info.num_outputs = l.outs as u32;
-        Ok(Node { id, kind: NodeKind::Plugin(l.ui), info, pos, cell: NodeCell::new(id, Some(l.proc_)), ins: l.ins, outs: l.outs, user_name: String::new(), user_preset: None })
+        Ok(Node { id, kind: NodeKind::Plugin(l.ui), info, pos, cell: NodeCell::new(id, Some(l.proc_)), ins: l.ins, outs: l.outs, user_name: String::new(), user_preset: None, midi_channel: 0, osc_midi: String::new(), ui_x: 0, ui_y: 0, window_open: false })
     }
 
     pub fn add_builtin(&mut self, kind: Kind, pos: Pos2, ctx: &Ctx) -> u32 {
@@ -413,6 +421,26 @@ impl Graph {
         ok
     }
 
+    fn midi_input_id(&self) -> Option<u32> {
+        self.nodes.iter().find(|n| matches!(n.kind, NodeKind::MidiIn)).map(|n| n.id)
+    }
+
+    /// True when Midi Input's param pin is cabled to this box (getMidiEnabledForNode, 0x14007a8c0).
+    pub fn midi_from_input(&self, id: u32) -> bool {
+        let Some(src) = self.midi_input_id() else { return false };
+        self.conns.iter().any(|c| c.0 == src && c.1 == MIDI_PIN && c.2 == id && c.3 == MIDI_PIN)
+    }
+
+    /// The mappings window's "Override plugin's default MIDI behaviour" removes that cable when
+    /// on and adds it when off (enableMidiForNode, 0x14007a740).
+    pub fn set_midi_from_input(&mut self, id: u32, enabled: bool) {
+        let Some(src) = self.midi_input_id() else { return };
+        self.conns.retain(|c| !(c.0 == src && c.1 == MIDI_PIN && c.2 == id && c.3 == MIDI_PIN));
+        if enabled {
+            self.connect(src, MIDI_PIN, id, MIDI_PIN);
+        }
+    }
+
     /// Resizes the audio I/O boxes to the device's active channels and drops dangling cables.
     pub fn set_device_channels(&mut self, ins: usize, outs: usize) {
         for n in &mut self.nodes {
@@ -431,7 +459,15 @@ impl Graph {
 
     pub fn desc(&self) -> GraphDesc {
         GraphDesc {
-            nodes: self.nodes.iter().map(|n| NodeDesc { cell: n.cell.clone(), kind: n.step_kind(), ins: n.ins, outs: n.outs }).collect(),
+            nodes: self.nodes.iter().map(|n| NodeDesc {
+                cell: n.cell.clone(),
+                kind: n.step_kind(),
+                ins: n.ins,
+                outs: n.outs,
+                midi_channel: n.midi_channel,
+                osc_midi: crate::engine::osc_hash(&n.osc_midi),
+                has_osc_midi: !n.osc_midi.is_empty(),
+            }).collect(),
             conns: self.conns.clone(),
             midi_maps: self.midi_maps.clone(),
             osc_maps: self.osc_maps.clone(),
@@ -456,7 +492,19 @@ impl Graph {
     pub fn to_patch_el(&mut self, name: &str, tempo: f64) -> El {
         let mut fg = El::new("FILTERGRAPH");
         for n in &mut self.nodes {
-            let mut f = El::new("FILTER").attr("uid", n.id).attr("x", n.pos.x.round()).attr("y", n.pos.y.round());
+            let mut f = El::new("FILTER")
+                .attr("uid", n.id)
+                .attr("x", n.pos.x.round())
+                .attr("y", n.pos.y.round())
+                .attr("uiLastX", n.ui_x)
+                .attr("uiLastY", n.ui_y)
+                .attr("windowOpen", n.window_open as i32);
+            if !n.is_io() {
+                f.set("MIDIChannel", n.midi_channel);
+                if !n.osc_midi.is_empty() {
+                    f.set("oscMIDIAddress", &n.osc_midi);
+                }
+            }
             f.set("program", n.program());
             if let Some(name) = n.user_preset_name() {
                 f.set("userPreset", name);
@@ -491,7 +539,9 @@ impl Graph {
             );
         }
         for m in &self.osc_maps {
-            maps = maps.with_child(El::new("OscMapping").attr("pluginId", m.node).attr("parameterIndex", m.param).attr("address", &m.address));
+            maps = maps.with_child(
+                El::new("OscMapping").attr("pluginId", m.node).attr("parameter", m.param).attr("address", &m.address).attr("parameterIndex", m.index),
+            );
         }
         let mut names = El::new("UserNames");
         for n in self.nodes.iter().filter(|n| !n.user_name.is_empty()) {
@@ -557,7 +607,7 @@ impl Graph {
                     Err(e) => {
                         errors.push(format!("{}: {e}", info.name));
                         let (ins, outs) = (info.num_inputs as usize, info.num_outputs as usize);
-                        Node { id, kind: NodeKind::Missing { state: state.clone(), program }, info, pos, cell: NodeCell::new(id, None), ins, outs, user_name: String::new(), user_preset: None }
+                        Node { id, kind: NodeKind::Missing { state: state.clone(), program }, info, pos, cell: NodeCell::new(id, None), ins, outs, user_name: String::new(), user_preset: None, midi_channel: 0, osc_midi: String::new(), ui_x: 0, ui_y: 0, window_open: false }
                     }
                 }
             };
@@ -567,6 +617,11 @@ impl Graph {
                 errors.push(format!("{} could not restore its saved settings.", node.name()));
             }
             node.set_bypass(f.get_b("bypass", false));
+            node.midi_channel = f.get_i("MIDIChannel", 0).clamp(0, 16) as u8;
+            node.osc_midi = f.get("oscMIDIAddress").unwrap_or("").trim().to_string();
+            node.ui_x = f.get_i("uiLastX", 0) as i32;
+            node.ui_y = f.get_i("uiLastY", 0) as i32;
+            node.window_open = f.get_b("windowOpen", false);
             g.nodes.push(node);
         }
         if let Some(un) = patch.child("UserNames") {
@@ -610,7 +665,15 @@ impl Graph {
         for m in found {
             let node = m.get_i("pluginId", -1).max(0) as u32;
             if g.node(node).is_some() {
-                g.osc_maps.push(OscMap { node, param: m.get_i("parameterIndex", 0) as i32, address: m.get("address").unwrap_or("").to_string() });
+                // The original writes the plugin parameter as "parameter" and the float's place in
+                // the message as "parameterIndex" (0x140058ef0). Older rebuild files stored the
+                // plugin parameter in parameterIndex and had no "parameter".
+                let (param, index) = if m.get("parameter").is_some() {
+                    (m.get_i("parameter", 0) as i32, m.get_i("parameterIndex", 0).clamp(0, 65535) as u16)
+                } else {
+                    (m.get_i("parameterIndex", 0) as i32, 0)
+                };
+                g.osc_maps.push(OscMap { node, param, index, address: m.get("address").unwrap_or("").to_string() });
             }
         }
         (g, errors)
@@ -701,7 +764,7 @@ mod tests {
         out.user_name = "Amp".into();
         let id = out.id;
         g.midi_maps.push(MidiMap { node: id, param: -1, cc: 7, channel: 1, latch: false, lower: 0.0, upper: 1.0 });
-        g.osc_maps.push(OscMap { node: id, param: -1, address: "/amp".into() });
+        g.osc_maps.push(OscMap { node: id, param: -1, index: 0, address: "/amp".into() });
 
         let el = g.to_patch_el("Song", 120.0);
         let maps = el.child("Mappings").expect("Mappings element");

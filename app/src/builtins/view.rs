@@ -103,11 +103,10 @@ impl Builtin {
     fn player_ui(&mut self, ui: &mut Ui, r: Rect, id: Id, c: &Scheme) {
         let (w, h) = (r.width(), r.height());
         let s = self.sh.clone();
-        if file_box(ui, at(r, 0.0, 0.0, w - 58.0, 24.0), id.with("file"), c, &self.file, true) {
-            if let Some(f) = pick_wav(&self.file) {
-                if let Err(m) = self.load_file(&f) {
-                    self.error = Some(("File Player Error".into(), format!("{m}\n{FILE_BUSY}")));
-                }
+        if let Some(f) = chosen_file(file_box(ui, at(r, 0.0, 0.0, w - 58.0, 24.0), id.with("file"), c, &self.file, true), &self.file, true) {
+            crate::settings::remember_sound(&f.display().to_string());
+            if let Err(m) = self.load_file(&f) {
+                self.error = Some(("File Player Error".into(), format!("{m}\n{FILE_BUSY}")));
             }
         }
         let playing = s.on.load(Relaxed);
@@ -141,10 +140,9 @@ impl Builtin {
     /// been written so far and the sync tick box.
     fn recorder_ui(&mut self, ui: &mut Ui, r: Rect, id: Id, c: &Scheme) {
         let (w, h) = (r.width(), r.height());
-        if file_box(ui, at(r, 0.0, 0.0, w - 28.0, 24.0), id.with("file"), c, &self.file, true) {
-            if let Some(f) = save_wav(&self.file) {
-                self.file = f.display().to_string();
-            }
+        if let Some(f) = chosen_file(file_box(ui, at(r, 0.0, 0.0, w - 28.0, 24.0), id.with("file"), c, &self.file, true), &self.file, false) {
+            crate::settings::remember_sound(&f.display().to_string());
+            self.file = f.display().to_string();
         }
         let rec = self.sh.record.load(Relaxed);
         if icon_button(ui, at(r, w - 26.0, 0.0, 24.0, 24.0), id.with("rec"), c, if rec { Icon::Stop } else { Icon::Record }, true, "Record audio input") {
@@ -175,12 +173,12 @@ impl Builtin {
         }
         let (ny, nh) = if editor {
             label(ui.painter(), at(r, 0.0, 0.0, 48.0, 24.0), "Click:", c);
-            if file_box(ui, at(r, 56.0, 0.0, w - 84.0, 24.0), id.with("click"), c, &self.sounds[1], true) {
-                self.choose_sound(1);
+            if let Some(f) = chosen_file(file_box(ui, at(r, 56.0, 0.0, w - 84.0, 24.0), id.with("click"), c, &self.sounds[1], true), &self.sounds[1], true) {
+                self.use_sound(1, &f);
             }
             label(ui.painter(), at(r, 0.0, 24.0, 64.0, 24.0), "Accent:", c);
-            if file_box(ui, at(r, 56.0, 24.0, w - 58.0, 24.0), id.with("accent"), c, &self.sounds[0], true) {
-                self.choose_sound(0);
+            if let Some(f) = chosen_file(file_box(ui, at(r, 56.0, 24.0, w - 58.0, 24.0), id.with("accent"), c, &self.sounds[0], true), &self.sounds[0], true) {
+                self.use_sound(0, &f);
             }
             (48.0, h - 71.0)
         } else {
@@ -203,11 +201,10 @@ impl Builtin {
         }
     }
 
-    fn choose_sound(&mut self, slot: usize) {
-        if let Some(f) = pick_wav(&self.sounds[slot]) {
-            if let Err(m) = self.set_sound(slot, Some(&f)) {
-                self.error = Some(("Metronome Error".into(), m));
-            }
+    fn use_sound(&mut self, slot: usize, f: &Path) {
+        crate::settings::remember_sound(&f.display().to_string());
+        if let Err(m) = self.set_sound(slot, Some(f)) {
+            self.error = Some(("Metronome Error".into(), m));
         }
     }
 
@@ -218,7 +215,13 @@ impl Builtin {
         let s = self.sh.clone();
         let rec = s.record.load(Relaxed);
         let sound = self.extra.iter().find(|(k, _)| k.eq_ignore_ascii_case("soundFile")).map(|(_, v)| v.as_str()).unwrap_or("");
-        file_box(ui, at(r, 0.0, 0.0, w - 84.0, 24.0), id.with("file"), c, sound, false);
+        let sound_owned = sound.to_string();
+        if let Some(f) = chosen_file(file_box(ui, at(r, 0.0, 0.0, w - 84.0, 24.0), id.with("file"), c, &sound_owned, true), &sound_owned, true) {
+            crate::settings::remember_sound(&f.display().to_string());
+            if let Err(m) = self.load_loop(&f) {
+                self.error = Some(("Looper Error".into(), m));
+            }
+        }
         let playing = s.on.load(Relaxed);
         if icon_button(ui, at(r, w - 80.0, 0.0, 24.0, 24.0), id.with("play"), c, if playing { Icon::Pause } else { Icon::Play }, !rec, PLAY_TIP) {
             self.set_param(0, 1.0);
@@ -295,6 +298,13 @@ fn wav_dialog(current: &str, open: bool) -> rfd::FileDialog {
     match Path::new(current).parent().filter(|p| p.is_dir()) {
         Some(dir) => d.set_directory(dir),
         None => d,
+    }
+}
+
+fn chosen_file(choice: Option<FileChoice>, current: &str, open: bool) -> Option<PathBuf> {
+    match choice? {
+        FileChoice::Browse => if open { pick_wav(current) } else { save_wav(current) },
+        FileChoice::Recent(p) => Some(PathBuf::from(p)),
     }
 }
 
@@ -466,9 +476,14 @@ fn icon_button(ui: &mut Ui, r: Rect, id: Id, c: &Scheme, icon: Icon, enabled: bo
     enabled && resp.clicked()
 }
 
+enum FileChoice {
+    Browse,
+    Recent(String),
+}
+
 /// The file row (FilenameComponent 0x1401ea3d0): the name in a combo-box face and a "..." button
-/// as wide as its text plus the row height. Clicking either asks to browse; returns true then.
-fn file_box(ui: &mut Ui, r: Rect, id: Id, c: &Scheme, path: &str, enabled: bool) -> bool {
+/// as wide as its text plus the row height. The combo lists recently used files; "..." browses.
+fn file_box(ui: &mut Ui, r: Rect, id: Id, c: &Scheme, path: &str, enabled: bool) -> Option<FileChoice> {
     let p = ui.painter().clone();
     let h = r.height();
     let bf = (h * 0.6).min(15.0);
@@ -492,7 +507,24 @@ fn file_box(ui: &mut Ui, r: Rect, id: Id, c: &Scheme, path: &str, enabled: bool)
     if !enabled {
         p.rect_filled(r, CornerRadius::ZERO, draw(with_alpha(c.straight(colours::PLUGIN_BG), 0.5)));
     }
-    enabled && (b.clicked() || combo.clicked())
+    let mut choice = if enabled && b.clicked() { Some(FileChoice::Browse) } else { None };
+    if enabled && combo.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(id.with("recent")));
+    }
+    let recent = crate::settings::recent_sounds();
+    if enabled {
+        egui::popup::popup_below_widget(ui, id.with("recent"), &combo, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+            if recent.is_empty() {
+                ui.label("(no recently selected files)");
+            }
+            for p in &recent {
+                if ui.button(p).clicked() {
+                    choice = Some(FileChoice::Recent(p.clone()));
+                }
+            }
+        });
+    }
+    choice
 }
 
 /// What a waveform display shows: `n` bins of [min L, max L, min R, max R], `block` samples each.

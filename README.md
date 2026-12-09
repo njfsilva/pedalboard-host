@@ -39,9 +39,9 @@ Pedalboard Host is a modern rebuild of **Pedalboard2 v2.09 (64-bit)**, the JUCE-
 - ⚡ **[Low-latency audio](docs/audio.md)** through ASIO or Windows Audio (WASAPI).
 - 🔀 **[Mixed audio systems](docs/audio.md#mix-asio-and-windows-audio)**: use ASIO and WASAPI independently for input and output, bridged across sample rates and clocks.
 - 📊 **[Latency display](docs/audio.md#latency-display)**: plug-in delay, plus estimated input-to-output latency on mixed routes.
-- 🎹 **[MIDI and OSC control](docs/mappings.md)**: map CCs and OSC messages to plugin parameters, switch patches with Program Change and drive the transport with MMC.
+- 🎹 **[MIDI and OSC control](docs/mappings.md)**: map CCs and OSC messages to plugin parameters, pass MIDI from one plugin into another, send notes over OSC, switch patches with Program Change and drive the transport with MMC.
 - 🧰 **[Application mappings](docs/mappings.md#map-a-shortcut-or-controller-to-a-command)**: assign keyboard shortcuts, MIDI CCs and OSC messages to menu, patch and transport commands.
-- 🗂️ **[Patches](docs/patches-and-presets.md)**: several patches per `.pdl` file, next/previous switching with optional wrap-around, and an organiser with import and export.
+- 🗂️ **[Patches](docs/patches-and-presets.md)**: several patches per `.pdl` file, next/previous switching with optional wrap-around, an organiser with import and export, and editors reopened where they were.
 - 🎚️ **[Presets](docs/patches-and-presets.md#use-the-processor-preset-bar)**: per-processor preset bars, `.fxp` import/export and a preset manager.
 - ⏱️ **Main transport**: tempo, tap tempo, play/pause and return to zero.
 - 🎨 **Colour schemes**: compatible with Pedalboard2's `.colourscheme` files.
@@ -85,10 +85,10 @@ Settings are stored in `%APPDATA%\PedalboardHost\settings.json`, and the default
 
 | Guide | Covers |
 |---|---|
-| [Audio setup and latency](docs/audio.md) | ASIO and WASAPI, mixing systems, the audio bridge, the latency display and how the engine works |
-| [MIDI, OSC and application mappings](docs/mappings.md) | Controller inputs, parameter mappings and command shortcuts |
-| [Patch and preset management](docs/patches-and-presets.md) | The patch organiser, preset bars, the preset library and file locations |
-| [Built-in processors](docs/built-in-processors.md) | The processors included with the host and the sound file formats they read |
+| [Audio setup and latency](docs/audio.md) | ASIO and WASAPI, mixing systems, the audio bridge, the test tone, the latency display and how the engine works |
+| [MIDI, OSC and application mappings](docs/mappings.md) | Controller inputs, MIDI between plugins, MIDI over OSC, parameter mappings and command shortcuts |
+| [Patch and preset management](docs/patches-and-presets.md) | The patch organiser, restored editors, preset bars, the preset library and file locations |
+| [Built-in processors](docs/built-in-processors.md) | The processors included with the host, saved looper takes and the sound file formats they read |
 | [Drag and drop](docs/drag-and-drop.md) | Dropping plugins, sound files and patch files onto the window |
 | [System tray](docs/system-tray.md) | Running hidden, starting in the tray and desktop windows |
 | [Development notes](docs/development.md) | Building, command-line options, project layout and design notes |
@@ -100,7 +100,8 @@ Settings are stored in `%APPDATA%\PedalboardHost\settings.json`, and the default
 - Input and output can use ASIO and WASAPI independently, with cross-system audio bridging and estimated end-to-end latency
 - Plugins are scanned in a separate process
 - The Metronome uses the device's actual sample rate instead of assuming 44.1 kHz
-- The Looper keeps loops in memory (up to 120 s). Loops aren't saved with the patch.
+- The Looper writes each take as a 16-bit stereo WAV and reopens it with the patch. A new take still stops at 120 s; the original is limited only by disk space.
+- DirectSound is not offered. The original's audio selector included it; this program uses ASIO and Windows Audio (WASAPI).
 - Boxes can be renamed by double-clicking their title
 - Dropped `.vst3` plugins are accepted, and a drop holding both plugins and sound files adds both. A dropped `.pdl` file asks about unsaved changes and becomes the file **Save** writes to; the original kept the old file name, so the next Save overwrote the previous file.
 - Sound files are recognised by their contents rather than their extension. MP3 and WMA use Windows' current media decoders, and the file pickers add an **All sound files** filter.

@@ -523,7 +523,7 @@ impl App {
     }
 
     fn audio_window(&mut self, ctx: &Context) {
-        let (mut apply, mut panel) = (false, false);
+        let (mut apply, mut panel, mut test) = (false, false, false);
         let info = self.engine.info.clone();
         let Some(d) = self.dlg.audio.as_mut() else { return };
         let close = subwin::show(ctx, Spec::new(subwin::id("audio"), "Audio Settings", Kind::fit(480.0).sizable()).escape(), |ui| {
@@ -609,6 +609,9 @@ impl App {
             if (input_asio || output_asio) && ui.add_enabled(same, Button::new("Open the driver's control panel")).clicked() {
                 panel = true;
             }
+            if ui.add_enabled(same && info.is_some(), Button::new("Test")).on_hover_text("Play a short tone through the output").clicked() {
+                test = true;
+            }
             if let Some(i) = info.as_ref().filter(|_| same) {
                 for (title, names, active) in [("Active outputs:", &i.out_names, &mut d.cfg.output_channels), ("Active inputs:", &i.in_names, &mut d.cfg.input_channels)] {
                     if names.is_empty() {
@@ -674,6 +677,9 @@ impl App {
         });
         if panel {
             self.engine.control_panel();
+        }
+        if test {
+            self.engine.play_test_tone();
         }
         if apply {
             let previous = self.settings.audio.clone();
@@ -817,17 +823,16 @@ impl App {
                 ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                 ui.label("A live effects host for VST and VST3 plugins, with ASIO and Windows audio.");
                 ui.label("Built with Rust and egui.");
+                ui.label(format!("Current IP Address: {}", local_ip()));
                 if let Some(i) = info {
                     ui.label(format!("Audio: {} ({}), {} Hz, {} samples", i.name, i.backend, i.sample_rate, i.block));
                 }
                 ui.collapsing("Missing features from Pedalboard2 for Windows", |ui| {
                     for (area, detail) in [
-                        ("Looper", "The original saves and reopens loop recordings as sound files. This Looper keeps takes in memory and limits them to two minutes."),
-                        ("Sound files", "The File Player and Audio Recorder have no list of recently used files."),
-                        ("MIDI routing", "Missing controls include filtering all notes for a plugin by MIDI channel, overriding its built-in controller assignments, and sending MIDI from one plugin into another."),
-                        ("OSC controllers", "The original can send MIDI notes to an instrument over OSC. When mapping a plugin knob, it also lets you pick a recently received address and choose which value in a message controls the knob. Here, you type the address and the first numeric value controls the knob."),
-                        ("Patch layout", "The original remembers which plugin editors were open and where you put them. Here, you reopen editors by hand. The board also uses numbered inputs and outputs even when a plugin provides names for them."),
-                        ("Audio and network setup", "DirectSound, the output test tone and the local IP address shown in the original’s About window are missing."),
+                        ("Looper length", "A take is also saved as a sound file and reopened with the patch. A new take still stops at two minutes, which is this program's own limit; the original is limited only by disk space."),
+                        ("MIDI from plugins", "Notes can pass from one plugin into another. A plugin has to offer those notes; some only change sound and send nothing on."),
+                        ("Pin names", "Boxes still label pins Input 1, Output 1 and so on, even when a plugin gives those pins names. Options has the switch, and it is not used yet."),
+                        ("DirectSound", "The original could use the old DirectSound devices. This program uses ASIO and Windows audio (WASAPI) instead."),
                     ] {
                         ui.strong(area);
                         ui.label(detail);
@@ -857,6 +862,15 @@ impl App {
             self.dlg.docs = !close;
         }
     }
+}
+
+/// The address this computer would use to reach the network, shown as "Current IP Address:".
+fn local_ip() -> String {
+    let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else { return "(none)".into() };
+    if sock.connect("1.1.1.1:80").is_err() {
+        return "(none)".into();
+    }
+    sock.local_addr().ok().map(|a| a.ip().to_string()).filter(|s| s != "0.0.0.0").unwrap_or_else(|| "(none)".into())
 }
 
 fn d_name(d: &Dialogs) -> String {

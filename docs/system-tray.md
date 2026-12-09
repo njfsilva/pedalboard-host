@@ -16,4 +16,4 @@ To launch with the window hidden, enable **Start in tray** under **Options → M
 
 ## Desktop windows
 
-Settings, the patch organiser and processor editors can be placed outside the main window. They hide and return with the main window, and share its taskbar button.
+Settings, the patch organiser and processor editors can be placed outside the main window. They hide and return with the main window, and share its taskbar button. A plugin window's position is saved with the patch and restored when that patch opens. See [Patch and preset management](patches-and-presets.md).

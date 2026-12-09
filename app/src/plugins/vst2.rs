@@ -3,13 +3,13 @@
 use super::editor::{client_size, fit_view, is_shown, plugin_view, resize_for_plugin, set_view_size, window_size, EditorWindow};
 use super::{c_text, Loaded, PluginInfo, PluginUi};
 use crate::presets::BAR_W;
-use crate::engine::{in_audio_thread, ProcessArgs, Processor, MIDI_CAP};
+use crate::engine::{in_audio_thread, MidiEvent, ProcessArgs, Processor, MIDI_CAP, MIDI_OUT_CAP};
 use crate::watchdog::{self, Stage};
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::{c_char, c_void, CStr};
 use std::path::Path;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 const MAGIC: i32 = 0x5673_7450; // 'VstP'
@@ -164,6 +164,9 @@ struct HostData {
     tempo: AtomicU64,
     pos: AtomicI64,
     playing: AtomicBool,
+    /// MIDI the plugin hands back during process (audioMasterProcessEvents). Audio thread only.
+    midi_out: UnsafeCell<[MidiEvent; MIDI_OUT_CAP]>,
+    midi_n: AtomicUsize,
 }
 
 unsafe impl Sync for HostData {}
@@ -181,6 +184,8 @@ impl HostData {
             tempo: AtomicU64::new(120f64.to_bits()),
             pos: AtomicI64::new(0),
             playing: AtomicBool::new(false),
+            midi_out: UnsafeCell::new([MidiEvent::default(); MIDI_OUT_CAP]),
+            midi_n: AtomicUsize::new(0),
         })
     }
 }
@@ -191,6 +196,38 @@ thread_local! {
 }
 
 const HOST_NAME: &[u8] = b"Pedalboard Host\0";
+
+/// Copies MIDI the plugin passed to audioMasterProcessEvents into the host buffer.
+fn take_plugin_midi(h: &HostData, ptr: *mut c_void) -> isize {
+    if ptr.is_null() || !in_audio_thread() {
+        return 0;
+    }
+    let n = unsafe { *(ptr as *const i32) };
+    if n <= 0 {
+        return 1;
+    }
+    // VstEvents: int numEvents, padding, reserved pointer, then event pointers.
+    let ptrs = unsafe { (ptr as *const u8).add(16) as *const *const VstMidiEvent };
+    let slot = unsafe { &mut *h.midi_out.get() };
+    let mut count = h.midi_n.load(Relaxed).min(MIDI_OUT_CAP);
+    for i in 0..n as usize {
+        if count >= MIDI_OUT_CAP {
+            break;
+        }
+        let ev = unsafe { *ptrs.add(i) };
+        if ev.is_null() {
+            continue;
+        }
+        let ev = unsafe { &*ev };
+        if ev.kind != 1 || ev.midi_data[0] < 0x80 {
+            continue;
+        }
+        slot[count] = MidiEvent { frame: ev.delta_frames.max(0) as u32, len: 3, data: [ev.midi_data[0], ev.midi_data[1], ev.midi_data[2]] };
+        count += 1;
+    }
+    h.midi_n.store(count, Relaxed);
+    1
+}
 
 unsafe extern "C" fn host_callback(effect: *mut AEffect, opcode: i32, index: i32, value: isize, ptr: *mut c_void, _opt: f32) -> isize {
     let host: Option<&HostData> = if effect.is_null() { None } else { ((*effect).resvd1 as *const HostData).as_ref() };
@@ -237,8 +274,8 @@ unsafe extern "C" fn host_callback(effect: *mut AEffect, opcode: i32, index: i32
                 })
             }
         }
-        // processEvents (MIDI sent by the plugin isn't routed onwards)
-        8 => 0,
+        // processEvents: MIDI the plugin sends, routed to whatever its param pin feeds.
+        8 => host.map_or(0, |h| take_plugin_midi(h, ptr)),
         // audioMasterIOChanged also signals a new initialDelay with the same channel layout.
         13 => host.map_or(0, |h| {
             if h.channels.get().is_some_and(|&layout| layout != ((*effect).num_inputs, (*effect).num_outputs)) {
@@ -595,6 +632,7 @@ impl Processor for V2Proc {
         for i in 0..self.outs {
             self.out_ptrs[i] = if i < outs { a.outputs[i] } else { self.out_scratch[i].as_mut_ptr() };
         }
+        self.inst.host.midi_n.store(0, Relaxed);
         if !a.midi_in.is_empty() {
             let count = a.midi_in.len().min(MIDI_CAP);
             for (k, ev) in a.midi_in[..count].iter().enumerate() {
@@ -653,6 +691,14 @@ impl Processor for V2Proc {
         for i in outs..a.outputs.len() {
             a.output(i).fill(0.0);
         }
+    }
+
+    fn drain_midi(&mut self, out: &mut [MidiEvent]) -> usize {
+        let n = self.inst.host.midi_n.load(Relaxed).min(out.len()).min(MIDI_OUT_CAP);
+        let src = unsafe { &*self.inst.host.midi_out.get() };
+        out[..n].copy_from_slice(&src[..n]);
+        self.inst.host.midi_n.store(0, Relaxed);
+        n
     }
 
     fn set_parameter(&mut self, index: i32, value: f32) {

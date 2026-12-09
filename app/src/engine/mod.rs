@@ -20,6 +20,8 @@ use std::time::Instant;
 
 pub const MIDI_CAP: usize = 1024;
 pub const OSC_CAP: usize = 256;
+/// MIDI a plugin may hand back in one block (routed onwards, never allocated in the callback).
+pub const MIDI_OUT_CAP: usize = 256;
 
 thread_local! {
     static AUDIO_THREAD: Cell<bool> = const { Cell::new(false) };
@@ -49,16 +51,38 @@ impl MidiEvent {
     pub fn status(&self) -> u8 {
         self.data[0] & 0xF0
     }
-    /// 1..=16
+    /// 1..=16 for channel messages. System messages (status ≥ 0xF0) are 0, as JUCE's getChannel.
     pub fn channel(&self) -> u8 {
-        (self.data[0] & 0x0F) + 1
+        if self.data[0] >= 0xF0 { 0 } else { (self.data[0] & 0x0F) + 1 }
     }
 }
+
+/// A plugin's MIDI-channel filter (0 = every channel). System messages pass only on Omni,
+/// matching BypassableInstance::processBlock (source, and the same test at 0x1400b8e10).
+pub fn allows_channel(filter: u8, ev: &MidiEvent) -> bool {
+    filter == 0 || ev.channel() == filter
+}
+
+/// A float for a parameter mapping, or a MIDI message for an instrument registered at this address.
+pub const OSC_FLOAT: u8 = 0;
+pub const OSC_MIDI: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OscEvent {
     pub hash: u64,
+    pub index: u16,
+    pub kind: u8,
     pub value: f32,
+    pub midi: [u8; 3],
+}
+
+impl OscEvent {
+    pub fn float(hash: u64, index: u16, value: f32) -> Self {
+        OscEvent { hash, index, kind: OSC_FLOAT, value, midi: [0; 3] }
+    }
+    pub fn midi(hash: u64, bytes: [u8; 3]) -> Self {
+        OscEvent { hash, index: 0, kind: OSC_MIDI, value: 0.0, midi: bytes }
+    }
 }
 
 pub fn osc_hash(addr: &str) -> u64 {
@@ -114,6 +138,10 @@ pub trait Processor: Send {
     fn process(&mut self, a: &ProcessArgs);
     /// Called on the audio thread for MIDI/OSC mappings (value 0..1).
     fn set_parameter(&mut self, _index: i32, _value: f32) {}
+    /// MIDI the plugin produced during the last `process`, copied into `out`. No allocation.
+    fn drain_midi(&mut self, _out: &mut [MidiEvent]) -> usize {
+        0
+    }
 }
 
 /// A node shared between the UI (identity, bypass flag) and the audio thread (processor).
@@ -154,6 +182,11 @@ pub struct NodeDesc {
     pub kind: StepKind,
     pub ins: usize,
     pub outs: usize,
+    /// 0 = every MIDI channel (Omni).
+    pub midi_channel: u8,
+    /// Hash of the OSC address that delivers MIDI notes to this plugin; unused when `has_osc_midi` is false.
+    pub osc_midi: u64,
+    pub has_osc_midi: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -171,6 +204,8 @@ pub struct MidiMap {
 pub struct OscMap {
     pub node: u32,
     pub param: i32,
+    /// Which float in the OSC message drives the parameter (OscMapping parameterIndex, 0x140058ef0).
+    pub index: u16,
     pub address: String,
 }
 
@@ -195,6 +230,11 @@ struct Step {
     out_ptrs: Vec<*mut f32>,
     outs: Vec<usize>,
     gets_midi: bool,
+    midi_channel: u8,
+    midi_from: Vec<usize>,
+    osc_midi: u64,
+    has_osc_midi: bool,
+    midi_out: Vec<MidiEvent>,
 }
 
 struct ActiveMap {
@@ -210,7 +250,8 @@ pub struct Plan {
     dev_in: Vec<usize>,
     dev_out: Vec<(Vec<usize>, usize)>,
     maps: Vec<ActiveMap>,
-    osc: Vec<(usize, u64, i32)>,
+    osc: Vec<(usize, u64, i32, u16)>,
+    scratch: Vec<MidiEvent>,
 }
 
 unsafe impl Send for Plan {}
@@ -273,6 +314,7 @@ impl Plan {
             let ins = if nd.kind == StepKind::AudioOut { dev_outs } else { nd.ins };
             let mut sources = vec![Vec::new(); ins];
             let mut gets_midi = false;
+            let mut midi_from = Vec::new();
             for &(s, sc, d, dc) in &g.conns {
                 if d != nd.cell.id {
                     continue;
@@ -282,8 +324,12 @@ impl Plan {
                     continue;
                 }
                 if dc == MIDI_PIN || sc == MIDI_PIN {
-                    if dc == MIDI_PIN && sc == MIDI_PIN && g.nodes[si].kind == StepKind::MidiIn {
-                        gets_midi = true;
+                    if dc == MIDI_PIN && sc == MIDI_PIN {
+                        if g.nodes[si].kind == StepKind::MidiIn {
+                            gets_midi = true;
+                        } else {
+                            midi_from.push(pos_of[si]);
+                        }
                     }
                     continue;
                 }
@@ -315,6 +361,11 @@ impl Plan {
                 out_ptrs: Vec::new(),
                 outs: out_buf[i].clone(),
                 gets_midi,
+                midi_channel: nd.midi_channel,
+                midi_from,
+                osc_midi: nd.osc_midi,
+                has_osc_midi: nd.has_osc_midi,
+                midi_out: Vec::with_capacity(MIDI_OUT_CAP),
             });
         }
         let mut pool = vec![0.0f32; nbuf * max_block];
@@ -342,9 +393,9 @@ impl Plan {
         let osc = g
             .osc_maps
             .iter()
-            .filter_map(|m| step_of.get(&m.node).map(|&s| (s, osc_hash(&m.address), m.param)))
+            .filter_map(|m| step_of.get(&m.node).map(|&s| (s, osc_hash(&m.address), m.param, m.index)))
             .collect();
-        Box::new(Plan { steps, pool, max_block, dev_in, dev_out, maps, osc })
+        Box::new(Plan { steps, pool, max_block, dev_in, dev_out, maps, osc, scratch: Vec::with_capacity(MIDI_CAP) })
     }
 
     #[inline]
@@ -390,23 +441,53 @@ impl Plan {
         }
     }
 
-    fn run(&mut self, frames: usize, t: &Transport, midi: &[MidiEvent]) {
+    fn run(&mut self, frames: usize, t: &Transport, midi: &[MidiEvent], osc_midi: &[(u64, MidiEvent)]) {
         let mb = self.max_block;
-        for si in 0..self.steps.len() {
+        let Plan { steps, scratch, pool, .. } = self;
+        for s in steps.iter_mut() {
+            s.midi_out.clear();
+        }
+        for si in 0..steps.len() {
+            scratch.clear();
+            let ch = steps[si].midi_channel;
+            if steps[si].gets_midi {
+                push_midi(scratch, midi, ch);
+            }
+            for k in 0..steps[si].midi_from.len() {
+                let src = steps[si].midi_from[k];
+                let n = steps[src].midi_out.len();
+                for j in 0..n {
+                    if scratch.len() >= MIDI_CAP {
+                        break;
+                    }
+                    let ev = steps[src].midi_out[j];
+                    if allows_channel(ch, &ev) {
+                        scratch.push(ev);
+                    }
+                }
+            }
+            if steps[si].has_osc_midi {
+                let hash = steps[si].osc_midi;
+                for (h, ev) in osc_midi {
+                    if *h == hash {
+                        push_midi(scratch, std::slice::from_ref(ev), ch);
+                    }
+                }
+            }
             // Sum inputs that have more than one source.
-            for ch in 0..self.steps[si].sources.len() {
-                if self.steps[si].sources[ch].len() > 1 {
-                    let dst = self.buf(self.steps[si].mix[ch]);
-                    let base = self.pool.as_ptr();
+            for ch_i in 0..steps[si].sources.len() {
+                if steps[si].sources[ch_i].len() > 1 {
+                    let dst = unsafe { pool.as_mut_ptr().add(steps[si].mix[ch_i] * mb) };
+                    let base = pool.as_ptr();
                     let d = unsafe { std::slice::from_raw_parts_mut(dst, frames) };
                     d.fill(0.0);
-                    for &s in &self.steps[si].sources[ch] {
+                    for &s in &steps[si].sources[ch_i] {
                         let src = unsafe { std::slice::from_raw_parts(base.add(s * mb), frames) };
                         d.iter_mut().zip(src).for_each(|(a, b)| *a += *b);
                     }
                 }
             }
-            let st = &self.steps[si];
+            let st = &mut steps[si];
             if st.kind != StepKind::Proc {
                 continue;
             }
@@ -414,10 +495,11 @@ impl Plan {
                 inputs: &st.in_ptrs,
                 outputs: &st.out_ptrs,
                 frames,
-                midi_in: if st.gets_midi { midi } else { &[] },
+                midi_in: scratch,
                 transport: t,
             };
-            if st.cell.bypass.load(Ordering::Relaxed) {
+            let bypassed = st.cell.bypass.load(Ordering::Relaxed);
+            if bypassed {
                 for (o, &op) in st.out_ptrs.iter().enumerate() {
                     let d = unsafe { std::slice::from_raw_parts_mut(op, frames) };
                     match st.in_ptrs.get(o) {
@@ -427,7 +509,21 @@ impl Plan {
                 }
             } else if let Some(p) = unsafe { st.cell.processor() } {
                 p.process(&args);
+                let mut produced = [MidiEvent::default(); MIDI_OUT_CAP];
+                let n = p.drain_midi(&mut produced);
+                st.midi_out.extend_from_slice(&produced[..n.min(MIDI_OUT_CAP)]);
             }
+        }
+    }
+}
+
+fn push_midi(dst: &mut Vec<MidiEvent>, src: &[MidiEvent], channel: u8) {
+    for ev in src {
+        if dst.len() >= MIDI_CAP {
+            break;
+        }
+        if allows_channel(channel, ev) {
+            dst.push(*ev);
         }
     }
 }
@@ -440,6 +536,8 @@ pub struct Shared {
     pub rtz: AtomicBool,
     pub sample_pos: AtomicI64,
     pub callbacks: AtomicU64,
+    /// Samples left of the output test tone. The audio thread counts it down.
+    pub tone_left: AtomicU32,
 }
 
 impl Shared {
@@ -460,7 +558,9 @@ pub struct AudioRuntime {
     shared: Arc<Shared>,
     pub sample_rate: f64,
     midi: Vec<MidiEvent>,
+    osc_midi: Vec<(u64, MidiEvent)>,
     load: f32,
+    tone_phase: f64,
 }
 
 impl AudioRuntime {
@@ -491,14 +591,26 @@ impl AudioRuntime {
         }
         let plan = &mut *self.plan;
         plan.apply_midi_maps(&self.midi);
+        self.osc_midi.clear();
         while let Ok(o) = self.osc_rx.pop() {
+            if o.kind == OSC_MIDI {
+                if self.osc_midi.len() < OSC_CAP {
+                    if let Some(ev) = MidiEvent::new(&o.midi) {
+                        self.osc_midi.push((o.hash, ev));
+                    }
+                }
+                continue;
+            }
             for k in 0..plan.osc.len() {
-                let (step, hash, param) = plan.osc[k];
-                if hash == o.hash {
+                let (step, hash, param, index) = plan.osc[k];
+                if hash == o.hash && index == o.index {
                     plan.set_param(step, param, o.value);
                 }
             }
         }
+        let n_osc = self.osc_midi.len().min(64);
+        let mut osc_packed = [(0u64, MidiEvent::default()); 64];
+        osc_packed[..n_osc].copy_from_slice(&self.osc_midi[..n_osc]);
         let sh = &self.shared;
         if sh.rtz.swap(false, Ordering::Relaxed) {
             sh.sample_pos.store(0, Ordering::Relaxed);
@@ -524,7 +636,8 @@ impl AudioRuntime {
                 }
             }
             let midi: &[MidiEvent] = if done == 0 { &self.midi } else { &[] };
-            plan.run(n, &t, midi);
+            let osc: &[(u64, MidiEvent)] = if done == 0 { &osc_packed[..n_osc] } else { &[] };
+            plan.run(n, &t, midi, osc);
             let base = plan.pool.as_ptr();
             for (k, &op) in outs.iter().enumerate() {
                 let d = std::slice::from_raw_parts_mut(op.add(done), n);
@@ -541,6 +654,7 @@ impl AudioRuntime {
             }
             done += n;
         }
+        mix_test_tone(outs, frames, &mut self.tone_phase, &sh.tone_left, self.sample_rate);
         if playing {
             sh.sample_pos.store(t.sample_pos, Ordering::Relaxed);
         }
@@ -551,6 +665,28 @@ impl AudioRuntime {
         sh.cpu.store(self.load.to_bits(), Ordering::Relaxed);
         sh.callbacks.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// A short 440 Hz tone through every output, counted down by the audio thread (no locks).
+/// The original's Test button plays a tone; the frequency and length are estimated.
+fn mix_test_tone(outs: &[*mut f32], frames: usize, phase: &mut f64, left: &AtomicU32, sample_rate: f64) {
+    let mut n = left.load(Ordering::Relaxed) as usize;
+    if n == 0 || frames == 0 || outs.is_empty() {
+        return;
+    }
+    n = n.min(frames);
+    let step = std::f64::consts::TAU * 440.0 / sample_rate.max(1.0);
+    for i in 0..n {
+        let s = (*phase).sin() as f32 * 0.2;
+        *phase += step;
+        for &op in outs {
+            unsafe { *op.add(i) += s };
+        }
+    }
+    if *phase > std::f64::consts::TAU * 64.0 {
+        *phase %= std::f64::consts::TAU;
+    }
+    left.store((left.load(Ordering::Relaxed) as usize - n) as u32, Ordering::Relaxed);
 }
 
 #[inline]
@@ -611,6 +747,7 @@ impl Engine {
             rtz: AtomicBool::new(false),
             sample_pos: AtomicI64::new(0),
             callbacks: AtomicU64::new(0),
+            tone_left: AtomicU32::new(0),
         });
         let rt = AudioRuntime {
             plan: Plan::build(&GraphDesc::default(), 512, 0, 0),
@@ -621,7 +758,9 @@ impl Engine {
             shared: shared.clone(),
             sample_rate: 44100.0,
             midi: Vec::with_capacity(MIDI_CAP),
+            osc_midi: Vec::with_capacity(OSC_CAP),
             load: 0.0,
+            tone_phase: 0.0,
         };
         Engine {
             runtime: Arc::new(Mutex::new(rt)),
@@ -634,6 +773,12 @@ impl Engine {
             info: None,
             running: false,
         }
+    }
+
+    /// Plays the Audio Settings test tone: about half a second of 440 Hz on the running output.
+    pub fn play_test_tone(&self) {
+        let n = (self.sample_rate() * 0.5) as u32;
+        self.shared.tone_left.store(n.max(1), Ordering::Relaxed);
     }
 
     pub fn sample_rate(&self) -> f64 {

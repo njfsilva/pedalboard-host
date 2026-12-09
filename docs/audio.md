@@ -9,6 +9,8 @@ Pedalboard Host plays audio through **ASIO** or **Windows Audio (WASAPI)**. You 
 
 Choose the device in **Options → Audio Settings**. Settings are stored in `%APPDATA%\PedalboardHost\settings.json`.
 
+**Test** plays a short 440 Hz tone, about half a second, through the output that is open. The button is available when the device in the dialog is the one that is running.
+
 ## Mix ASIO and Windows Audio
 
 In **Options → Audio Settings**, choose the **Input system** and **Output system** independently, then select the corresponding devices. When both are ASIO, choose one driver for both directions. The mixed routes support:

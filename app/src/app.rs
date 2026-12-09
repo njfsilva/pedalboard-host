@@ -263,6 +263,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>, start_file: Option<PathBuf>) -> App {
         // The check picture always shows a fresh, plugin-free setup.
         let settings = if shot.is_some() { Settings::default() } else { Settings::load() };
+        crate::settings::publish_recent(&settings.recent_sounds);
         let scheme = crate::dialogs::load_scheme(&settings.colour_scheme).unwrap_or_default();
         let (tx, rx) = mpsc::channel();
         let mut app = App {
@@ -473,6 +474,32 @@ impl App {
         self.patches[self.current].el = Some(el);
     }
 
+    /// Remembers which editors are open, and where a plugin's window sits, so the next save
+    /// writes windowOpen / uiLastX / uiLastY the way the original does (0x14002d9e0).
+    fn remember_editors(&mut self) {
+        let builtins = self.dlg.editors.clone();
+        for n in &mut self.graph.nodes {
+            if n.is_io() {
+                continue;
+            }
+            let open = match &n.kind {
+                NodeKind::Plugin(p) => p.editor_open(),
+                NodeKind::Builtin(_) => builtins.contains(&n.id),
+                _ => false,
+            };
+            let (x, y) = match &n.kind {
+                NodeKind::Plugin(p) => p.editor_window().map(|w| w.origin()).unwrap_or((n.ui_x, n.ui_y)),
+                _ => (n.ui_x, n.ui_y),
+            };
+            if n.window_open != open || (open && (n.ui_x, n.ui_y) != (x, y)) {
+                n.window_open = open;
+                n.ui_x = x;
+                n.ui_y = y;
+                self.dirty = true;
+            }
+        }
+    }
+
     pub fn load_current(&mut self) {
         if self.patches.is_empty() {
             self.patches.push(Patch::untitled(120.0));
@@ -503,10 +530,23 @@ impl App {
         }
         self.dlg.mappings = None;
         self.dlg.editors.clear();
+        let reopen: Vec<(u32, i32, i32)> = self.graph.nodes.iter().filter(|n| n.window_open && !n.is_io()).map(|n| (n.id, n.ui_x, n.ui_y)).collect();
         // The boxes are new, and with them their bars and what those kept.
         self.preset_bars.clear();
         self.dlg.raise = None;
         self.rebuild();
+        for (id, x, y) in reopen {
+            self.open_editor(id);
+            if let Some(n) = self.graph.node_mut(id) {
+                if let Some(p) = n.plugin() {
+                    if let Some(w) = p.editor_window() {
+                        if x != 0 || y != 0 {
+                            w.place(x, y);
+                        }
+                    }
+                }
+            }
+        }
         // The old processors stay alive inside the old plan until the audio thread lets go of it.
         drop(old);
         self.apply_tempo(tempo);
@@ -1082,6 +1122,15 @@ impl eframe::App for App {
         if !self.drops.is_empty() {
             ctx.set_cursor_icon(CursorIcon::Progress);
         }
+        if let Some(files) = crate::settings::take_recent() {
+            if self.settings.recent_sounds != files {
+                self.settings.recent_sounds = files;
+                if self.shot.is_none() {
+                    self.settings.save();
+                }
+            }
+        }
+        self.remember_editors();
         if self.shot.is_some() {
             self.screenshot(ctx);
         } else if self.engine.running {

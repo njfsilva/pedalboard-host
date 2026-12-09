@@ -944,12 +944,44 @@ impl App {
         }
         let first = if node.num_params() > 0 { 0 } else { -1 };
         let slug = safe(node.name()).replace(' ', "_");
+        let mut midi_channel = node.midi_channel;
+        let mut override_midi = !self.graph.midi_from_input(id);
+        let mut osc_addr = node.osc_midi.clone();
+        let received: Vec<String> = self.osc_addresses.iter().cloned().collect();
         let mut midi: Vec<(usize, MidiMap)> = self.graph.midi_maps.iter().copied().enumerate().filter(|(_, m)| m.node == id).collect();
         let mut osc: Vec<(usize, OscMap)> = self.graph.osc_maps.iter().cloned().enumerate().filter(|(_, m)| m.node == id).collect();
         let (mut changed, mut del_midi, mut del_osc, mut add_midi, mut add_osc) = (false, None, None, false, false);
         let (params, learn) = (&d.params, &mut d.learn);
         let spec = Spec::new(subwin::id(("mappings", id)), &title, subwin::Kind::fill(MAPPINGS_SIZE, MAPPINGS_MIN, true).scrolled());
         let close = subwin::show(ctx, spec, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("MIDI Channel:");
+                let shown = if midi_channel == 0 { "Omni".to_string() } else { midi_channel.to_string() };
+                ComboBox::from_id_salt("node_midi_ch").selected_text(shown).width(72.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut midi_channel, 0, "Omni");
+                    for ch in 1..=16 {
+                        ui.selectable_value(&mut midi_channel, ch, ch.to_string());
+                    }
+                });
+                ui.checkbox(&mut override_midi, "Override plugin's default MIDI behaviour");
+            });
+            ui.horizontal(|ui| {
+                ui.label("OSC MIDI Address:");
+                ui.add(TextEdit::singleline(&mut osc_addr).hint_text("/instrument").desired_width(220.0));
+                ui.label("(leave blank if you don't want to receive MIDI over OSC)");
+            });
+            if !received.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label("Received:");
+                    ComboBox::from_id_salt("osc_received").selected_text("pick an address").width(220.0).show_ui(ui, |ui| {
+                        for a in &received {
+                            if ui.selectable_label(osc_addr == *a, a).clicked() {
+                                osc_addr.clone_from(a);
+                            }
+                        }
+                    });
+                });
+            }
             ui.strong("MIDI controllers");
             if midi.is_empty() {
                 ui.label("No MIDI mappings yet.");
@@ -985,14 +1017,31 @@ impl App {
             if osc.is_empty() {
                 ui.label("No OSC mappings yet.");
             } else {
-                Grid::new("osc_maps").num_columns(3).striped(true).spacing([10.0, 6.0]).show(ui, |ui| {
-                    for h in ["Parameter", "Address", ""] {
+                Grid::new("osc_maps").num_columns(4).striped(true).spacing([10.0, 6.0]).show(ui, |ui| {
+                    for h in ["Parameter", "Address", "Value", ""] {
                         ui.strong(h);
                     }
                     ui.end_row();
                     for (k, m) in osc.iter_mut() {
                         changed |= param_combo(ui, ("op", *k), &mut m.param, params);
-                        changed |= ui.add(TextEdit::singleline(&mut m.address).desired_width(240.0)).changed();
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(TextEdit::singleline(&mut m.address).desired_width(180.0)).changed();
+                            if !received.is_empty() {
+                                ComboBox::from_id_salt(("oa", *k)).selected_text("…").width(28.0).show_ui(ui, |ui| {
+                                    for a in &received {
+                                        if ui.selectable_label(m.address == *a, a).clicked() {
+                                            m.address.clone_from(a);
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                        let mut idx = m.index as u32;
+                        if ui.add(DragValue::new(&mut idx).range(0..=64)).on_hover_text("Which number in the message controls this knob").changed() {
+                            m.index = idx as u16;
+                            changed = true;
+                        }
                         if ui.button("Remove").clicked() {
                             del_osc = Some(*k);
                         }
@@ -1002,6 +1051,18 @@ impl App {
             }
             add_osc |= ui.button("Add OSC mapping").clicked();
         });
+        if let Some(n) = self.graph.node_mut(id) {
+            if n.midi_channel != midi_channel || n.osc_midi != osc_addr {
+                n.midi_channel = midi_channel;
+                n.osc_midi = osc_addr;
+                changed = true;
+            }
+        }
+        let want_midi = !override_midi;
+        if self.graph.midi_from_input(id) != want_midi {
+            self.graph.set_midi_from_input(id, want_midi);
+            changed = true;
+        }
         if changed {
             for (k, m) in &midi {
                 self.graph.midi_maps[*k] = *m;
@@ -1024,7 +1085,7 @@ impl App {
             changed = true;
         }
         if add_osc {
-            self.graph.osc_maps.push(OscMap { node: id, param: first, address: format!("/{slug}/{}", first + 1) });
+            self.graph.osc_maps.push(OscMap { node: id, param: first, index: 0, address: format!("/{slug}/{}", first + 1) });
             changed = true;
         }
         if changed {

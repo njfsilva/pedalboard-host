@@ -116,6 +116,9 @@ pub struct Settings {
     pub app_mappings: Vec<AppMapping>,
     pub colour_scheme: String,
     pub last_file: String,
+    /// Sound files opened or saved by the File Player and Audio Recorder, newest first.
+    #[serde(default)]
+    pub recent_sounds: Vec<String>,
 }
 
 impl Default for Settings {
@@ -151,6 +154,7 @@ impl Default for Settings {
             app_mappings: Vec::new(),
             colour_scheme: "default".into(),
             last_file: String::new(),
+            recent_sounds: Vec::new(),
         }
     }
 }
@@ -187,6 +191,43 @@ impl Settings {
             let _ = std::fs::write(d.join("settings.json"), t);
         }
     }
+}
+
+/// Newest-first list the File Player and Recorder menus share. The original's file row shows
+/// "(no recently selected files)" when the list is empty (0x140424478). How many it keeps was
+/// not in the program text, so this keeps 10 (estimated).
+const RECENT_KEEP: usize = 10;
+static RECENT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static RECENT_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn publish_recent(files: &[String]) {
+    if let Ok(mut g) = RECENT.lock() {
+        *g = files.iter().take(RECENT_KEEP).cloned().collect();
+    }
+}
+
+pub fn recent_sounds() -> Vec<String> {
+    RECENT.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+pub fn remember_sound(path: &str) {
+    let path = path.trim();
+    if path.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = RECENT.lock() {
+        g.retain(|p| p != path);
+        g.insert(0, path.to_string());
+        g.truncate(RECENT_KEEP);
+    }
+    RECENT_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn take_recent() -> Option<Vec<String>> {
+    if !RECENT_DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    Some(recent_sounds())
 }
 
 #[cfg(test)]
