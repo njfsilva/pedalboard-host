@@ -10,6 +10,11 @@
 mod app;
 mod app_mappings;
 mod bars;
+#[cfg(test)]
+mod alloc_probe;
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOCATOR: alloc_probe::ProbeAllocator = alloc_probe::ProbeAllocator;
 mod builtins;
 mod colours;
 mod dialogs;

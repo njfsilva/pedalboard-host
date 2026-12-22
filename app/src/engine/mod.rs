@@ -252,6 +252,8 @@ pub struct Plan {
     maps: Vec<ActiveMap>,
     osc: Vec<(usize, u64, i32, u16)>,
     scratch: Vec<MidiEvent>,
+    /// Reused for `Processor::drain_midi`; zeroed once here, never per block.
+    midi_out: Vec<MidiEvent>,
 }
 
 unsafe impl Send for Plan {}
@@ -395,7 +397,17 @@ impl Plan {
             .iter()
             .filter_map(|m| step_of.get(&m.node).map(|&s| (s, osc_hash(&m.address), m.param, m.index)))
             .collect();
-        Box::new(Plan { steps, pool, max_block, dev_in, dev_out, maps, osc, scratch: Vec::with_capacity(MIDI_CAP) })
+        Box::new(Plan {
+            steps,
+            pool,
+            max_block,
+            dev_in,
+            dev_out,
+            maps,
+            osc,
+            scratch: Vec::with_capacity(MIDI_CAP),
+            midi_out: vec![MidiEvent::default(); MIDI_OUT_CAP],
+        })
     }
 
     #[inline]
@@ -443,7 +455,7 @@ impl Plan {
 
     fn run(&mut self, frames: usize, t: &Transport, midi: &[MidiEvent], osc_midi: &[(u64, MidiEvent)]) {
         let mb = self.max_block;
-        let Plan { steps, scratch, pool, .. } = self;
+        let Plan { steps, scratch, midi_out, pool, .. } = self;
         for s in steps.iter_mut() {
             s.midi_out.clear();
         }
@@ -509,9 +521,8 @@ impl Plan {
                 }
             } else if let Some(p) = unsafe { st.cell.processor() } {
                 p.process(&args);
-                let mut produced = [MidiEvent::default(); MIDI_OUT_CAP];
-                let n = p.drain_midi(&mut produced);
-                st.midi_out.extend_from_slice(&produced[..n.min(MIDI_OUT_CAP)]);
+                let n = p.drain_midi(midi_out).min(MIDI_OUT_CAP);
+                st.midi_out.extend_from_slice(&midi_out[..n]);
             }
         }
     }
@@ -714,6 +725,14 @@ pub struct DeviceInfo {
     pub in_latency: u32,
     pub out_latency: u32,
     pub mixed: Option<Arc<bridge::Timing>>,
+}
+
+impl DeviceInfo {
+    /// Driver-reported input plus output delay in samples. Audio passes through the host
+    /// inside one callback, so the host adds no buffer between them.
+    pub fn round_trip_samples(&self) -> u32 {
+        self.in_latency.saturating_add(self.out_latency)
+    }
 }
 
 pub enum Device {
@@ -1229,6 +1248,92 @@ mod tests {
         engine.stop();
         assert!(!engine.running);
         assert_eq!(engine.shared.cpu.load(Ordering::Relaxed), 0);
+    }
+
+    struct QuietProc {
+        gain: f32,
+        midi_seen: Arc<AtomicUsize>,
+    }
+
+    impl Processor for QuietProc {
+        fn prepare(&mut self, _sample_rate: f64, _max_block: usize) {}
+
+        fn process(&mut self, a: &ProcessArgs) {
+            self.midi_seen.fetch_add(a.midi_in.len(), Ordering::Relaxed);
+            for i in 0..a.outputs.len() {
+                let d = a.output(i);
+                if i < a.inputs.len() {
+                    let s = a.input(i);
+                    d.iter_mut().zip(s).for_each(|(o, x)| *o = *x * self.gain);
+                } else {
+                    d.fill(0.0);
+                }
+            }
+        }
+
+        fn set_parameter(&mut self, index: i32, value: f32) {
+            if index == 0 {
+                self.gain = value;
+            }
+        }
+
+        fn drain_midi(&mut self, out: &mut [MidiEvent]) -> usize {
+            if let Some(first) = out.first_mut() {
+                *first = MidiEvent { frame: 0, len: 3, data: [0x90, 60, 100] };
+                1
+            } else {
+                0
+            }
+        }
+    }
+
+    #[test]
+    fn the_audio_callback_path_never_allocates_even_with_midi_and_osc_traffic() {
+        let midi1 = Arc::new(AtomicUsize::new(0));
+        let midi2 = Arc::new(AtomicUsize::new(0));
+        let p1 = NodeCell::new(1, Some(Box::new(QuietProc { gain: 1.0, midi_seen: midi1.clone() })));
+        let p2 = NodeCell::new(2, Some(Box::new(QuietProc { gain: 1.0, midi_seen: midi2.clone() })));
+        let mut n1 = nd(p1, StepKind::Proc, 1, 1);
+        n1.has_osc_midi = true;
+        n1.osc_midi = osc_hash("/midi");
+        let n2 = nd(p2, StepKind::Proc, 1, 1);
+        let mut g = GraphDesc::default();
+        g.nodes = vec![
+            nd(NodeCell::new(0, None), StepKind::AudioIn, 0, 0),
+            n1,
+            n2,
+            nd(NodeCell::new(3, None), StepKind::AudioOut, 0, 0),
+            nd(NodeCell::new(4, None), StepKind::MidiIn, 0, 0),
+        ];
+        g.conns = vec![(0, 0, 1, 0), (1, 0, 2, 0), (2, 0, 3, 0), (4, MIDI_PIN, 1, MIDI_PIN), (1, MIDI_PIN, 2, MIDI_PIN)];
+        g.midi_maps = vec![MidiMap { node: 1, param: 0, cc: 7, channel: 0, latch: false, lower: 0.0, upper: 1.0 }];
+        g.osc_maps = vec![OscMap { node: 1, param: 0, index: 0, address: "/gain".into() }];
+        let mut engine = Engine::new();
+        engine.set_plan(Plan::build(&g, 16, 1, 1));
+        // Fill the queues before measuring: these pushes happen on the window thread.
+        send_midi(&engine, &[[0xB0, 7, 64], [0x90, 60, 100]]);
+        {
+            let mut tx = engine.osc_tx.lock().unwrap();
+            tx.push(OscEvent::float(osc_hash("/gain"), 0, 0.5)).unwrap();
+            tx.push(OscEvent::midi(osc_hash("/midi"), [0x90, 62, 100])).unwrap();
+        }
+        let input = vec![vec![0.25f32; 64]];
+        let mut output = vec![vec![0.0f32; 64]];
+        let ip: Vec<*const f32> = input.iter().map(|v| v.as_ptr()).collect();
+        let op: Vec<*mut f32> = output.iter_mut().map(|v| v.as_mut_ptr()).collect();
+        let mut rt = engine.runtime.lock().unwrap();
+        let (_, allocations) = crate::alloc_probe::count_allocations(|| unsafe { rt.process(&ip, &op, 64) });
+        assert_eq!(allocations, 0, "the audio callback allocated on its hot path");
+        assert!(output[0].iter().all(|&v| (v - 0.125).abs() < 1e-6));
+        assert!(midi2.load(Ordering::Relaxed) > 0, "MIDI did not pass from one processor to the next");
+    }
+
+    #[test]
+    fn device_latency_round_trip_adds_no_extra_host_buffer() {
+        let info = DeviceInfo { in_latency: 128, out_latency: 256, block: 512, ..Default::default() };
+        assert_eq!(info.round_trip_samples(), 384);
+        assert_eq!(DeviceInfo::default().round_trip_samples(), 0);
+        assert_eq!(DeviceInfo { in_latency: u32::MAX, out_latency: 1, ..Default::default() }.round_trip_samples(), u32::MAX);
     }
 
     #[test]

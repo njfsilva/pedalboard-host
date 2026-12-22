@@ -727,10 +727,13 @@ These are new in the rebuild and are not taken from the original.
   - The driver's buffer-switch callback converts the samples in place and runs the patch at once.
   - There is no extra buffering, so the latency equals the driver's buffer.
 - **Audio callback:**
-  - It never allocates, waits on a lock or frees memory.
+  - It never allocates, blocks on a lock or frees memory (`try_lock` only skips a block if the window thread holds the engine); an automated test wraps the allocator and checks that a block with MIDI and OSC traffic makes zero allocations on the audio path.
+  - On the direct ASIO route, 32-bit float inputs are read straight from the driver's buffer and 32-bit float outputs are rendered straight into it, without scratch copies or conversion. Other sample formats convert through preallocated scratch, and an output whose buffer aliases an input uses scratch instead.
   - A new patch arrives through a lock-free queue as a precompiled plan (processing order, buffer pool, pointer tables).
   - Replaced plans go back to the window thread and are freed there.
+  - MIDI produced by each processor is drained into one preallocated buffer shared by the plan, instead of a fresh 4 KB buffer being zeroed for every processor on every block.
   - Denormals are flushed to zero.
+  - The audio settings window reports the device's input plus output latency without adding another host buffer (the host processes inside one callback).
 - **Windows Audio (WASAPI):** the fallback when no ASIO driver exists. The input ring is trimmed every callback so input latency can't build up. If the chosen input device can't run at the output's sample rate (Windows shared mode often fixes each endpoint at its own rate, such as 44.1 kHz input and 48 kHz output), the input opens at its own default rate and the same lock-free audio bridge used by mixed ASIO/Windows routes resamples it and follows its clock. Input open errors are reported as an Audio Device Error instead of silently leaving the Audio Input box empty. This rule is the rebuild's own (**estimated**, not in the original, which requires matching rates).
 - The audio thread applies **MIDI and OSC processor mappings**. The main window dispatches application commands using the mappings in `AppMappings.xml`.
 - **Plugins:**

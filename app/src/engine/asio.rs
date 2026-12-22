@@ -129,6 +129,75 @@ pub fn reset_requested() -> bool {
     RESET.swap(false, Ordering::Relaxed)
 }
 
+/// ASIO sample type for 32-bit float, little endian.
+const ASIO_FLOAT32_LSB: i32 = 19;
+
+/// Prepares the channel pointers and runs one driver callback block.
+///
+/// # Safety
+/// `half` must select buffers the driver has made valid, and every non-null buffer must
+/// hold `n` samples of the channel's declared type.
+unsafe fn process_block(st: &mut CbState, half: usize, n: usize, callback_time: Option<Instant>) {
+    let n_in = st.in_types.len();
+    if matches!(st.route, CallbackRoute::Direct) {
+        // On the direct route float32 inputs are read straight from the driver's buffer
+        // and float32 outputs rendered straight into it: no scratch copy or conversion.
+        for i in 0..n_in {
+            let src = st.bufs[i].buffers[half] as *const u8;
+            if src.is_null() {
+                st.scratch_in[i][..n].fill(0.0);
+                st.in_ptrs[i] = st.scratch_in[i].as_ptr();
+            } else if st.in_types[i] == ASIO_FLOAT32_LSB {
+                st.in_ptrs[i] = src as *const f32;
+            } else {
+                read_samples(st.in_types[i], src, &mut st.scratch_in[i][..n]);
+                st.in_ptrs[i] = st.scratch_in[i].as_ptr();
+            }
+        }
+    } else {
+        // Mixed routes need contiguous host buffers for the bridge.
+        for i in 0..n_in {
+            let src = st.bufs[i].buffers[half] as *const u8;
+            if src.is_null() {
+                st.scratch_in[i][..n].fill(0.0);
+            } else {
+                read_samples(st.in_types[i], src, &mut st.scratch_in[i][..n]);
+            }
+        }
+    }
+    if let CallbackRoute::Capture(writer) = &mut st.route {
+        writer.write(n, callback_time.expect("capture route timestamp"), |f, ch| st.scratch_in[ch][f]);
+        return;
+    }
+    if let CallbackRoute::Playback(reader) = &mut st.route {
+        reader.read(&mut st.scratch_in, n, callback_time.expect("playback route timestamp"));
+    }
+    let n_out = st.out_types.len();
+    for k in 0..n_out {
+        let dst = st.bufs[n_in + k].buffers[half] as *mut u8;
+        // Never render in place of an input buffer that the graph may still read later.
+        let direct_dst = !dst.is_null()
+            && st.out_types[k] == ASIO_FLOAT32_LSB
+            && st.in_ptrs.iter().all(|&p| p as *const u8 != dst);
+        st.out_ptrs[k] = if direct_dst { dst as *mut f32 } else { st.scratch_out[k].as_mut_ptr() };
+    }
+    match st.runtime.try_lock() {
+        Ok(mut rt) => rt.process(&st.in_ptrs, &st.out_ptrs, n),
+        Err(_) => {
+            for k in 0..n_out {
+                std::slice::from_raw_parts_mut(st.out_ptrs[k], n).fill(0.0);
+            }
+        }
+    }
+    for k in 0..n_out {
+        let dst = st.bufs[n_in + k].buffers[half] as *mut u8;
+        if dst.is_null() || (st.out_types[k] == ASIO_FLOAT32_LSB && st.out_ptrs[k] as *mut u8 == dst) {
+            continue;
+        }
+        write_samples(st.out_types[k], &st.scratch_out[k][..n], dst);
+    }
+}
+
 extern "C" fn buffer_switch(index: i32, _direct: i32) {
     let p = STATE.load(Ordering::Acquire);
     if p.is_null() {
@@ -136,29 +205,9 @@ extern "C" fn buffer_switch(index: i32, _direct: i32) {
     }
     let st = unsafe { &mut *p };
     let half = (index & 1) as usize;
-    let n_in = st.in_types.len();
     let n = st.block;
-    let callback_time = match st.route {
-        CallbackRoute::Direct => None,
-        _ => Some(Instant::now()),
-    };
-    for i in 0..n_in {
-        unsafe { read_samples(st.in_types[i], st.bufs[i].buffers[half] as *const u8, &mut st.scratch_in[i][..n]) };
-    }
-    if let CallbackRoute::Capture(writer) = &mut st.route {
-        writer.write(n, callback_time.unwrap(), |f, ch| st.scratch_in[ch][f]);
-        return;
-    }
-    if let CallbackRoute::Playback(reader) = &mut st.route {
-        reader.read(&mut st.scratch_in, n, callback_time.unwrap());
-    }
-    match st.runtime.try_lock() {
-        Ok(mut rt) => unsafe { rt.process(&st.in_ptrs, &st.out_ptrs, n) },
-        Err(_) => st.scratch_out.iter_mut().for_each(|b| b.fill(0.0)),
-    }
-    for (k, ty) in st.out_types.iter().enumerate() {
-        unsafe { write_samples(*ty, &st.scratch_out[k][..n], st.bufs[n_in + k].buffers[half] as *mut u8) };
-    }
+    let callback_time = if matches!(st.route, CallbackRoute::Direct) { None } else { Some(Instant::now()) };
+    unsafe { process_block(st, half, n, callback_time) };
     if st.post_output {
         unsafe { ((*(*st.driver).vtbl).output_ready)(st.driver) };
     }
@@ -528,6 +577,44 @@ impl Drop for AsioDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::bridge::Timing;
+    use crate::engine::{Engine, GraphDesc, NodeCell, NodeDesc, Plan, StepKind};
+    use std::time::Duration;
+
+    fn loopback_engine(frames: usize) -> Engine {
+        let node = |id: u32, kind: StepKind| NodeDesc {
+            cell: NodeCell::new(id, None), kind, ins: 0, outs: 0, midi_channel: 0, osc_midi: 0, has_osc_midi: false,
+        };
+        let g = GraphDesc {
+            nodes: vec![node(0, StepKind::AudioIn), node(1, StepKind::AudioOut)],
+            conns: vec![(0, 0, 1, 0)],
+            ..Default::default()
+        };
+        let mut engine = Engine::new();
+        engine.set_plan(Plan::build(&g, frames, 1, 1));
+        engine
+    }
+
+    fn fake_state(engine: &Engine, bufs: Vec<BufferInfo>, in_types: Vec<i32>, out_types: Vec<i32>, block: usize) -> Box<CbState> {
+        let scratch_in = vec![vec![777.0f32; block]; in_types.len()];
+        let mut scratch_out = vec![vec![-777.0f32; block]; out_types.len()];
+        let in_ptrs = scratch_in.iter().map(|b| b.as_ptr()).collect();
+        let out_ptrs = scratch_out.iter_mut().map(|b| b.as_mut_ptr()).collect();
+        Box::new(CbState {
+            driver: null_mut(),
+            bufs,
+            in_types,
+            out_types,
+            block,
+            scratch_in,
+            scratch_out,
+            in_ptrs,
+            out_ptrs,
+            runtime: engine.runtime.clone(),
+            post_output: false,
+            route: CallbackRoute::Direct,
+        })
+    }
 
     #[test]
     fn driver_messages_are_answered_like_the_original() {
@@ -544,5 +631,113 @@ mod tests {
         assert_eq!((msg(7, 0), msg(8, 0)), (0, 0));
         sample_rate_changed(44100.0);
         assert!(!reset_requested(), "a bare rate change notice restarts nothing");
+    }
+
+    #[test]
+    fn sample_conversions_round_trip_for_every_supported_asio_type() {
+        let block = 8;
+        let source = [0.0f32, 0.25, -0.25, 0.5, -0.5, 0.125, -0.125, 1.0];
+        let width = |ty: i32| match ty {
+            16 | 0 => 2,
+            17 | 1 => 3,
+            18 | 2 | 19 | 3 | 8..=11 | 24..=27 => 4,
+            20 | 4 => 8,
+            _ => 0,
+        };
+        for ty in [19, 3, 16, 0, 17, 1, 18, 2, 20, 4, 8, 9, 10, 11, 24, 25, 26, 27] {
+            let mut bytes = vec![0xA5u8; block * width(ty)];
+            unsafe { write_samples(ty, &source, bytes.as_mut_ptr()) };
+            let mut got = [0.0f32; 8];
+            unsafe { read_samples(ty, bytes.as_ptr(), &mut got) };
+            for (wrote, read) in source.iter().zip(got) {
+                assert!((wrote - read).abs() < 2.0 / 32768.0, "type {ty}: wrote {wrote}, read {read}");
+            }
+        }
+        // An unknown driver type is silence, not stale memory.
+        let mut got = [9.0f32; 4];
+        unsafe { read_samples(99, [1u8; 16].as_ptr(), &mut got) };
+        assert_eq!(got, [0.0; 4]);
+    }
+
+    #[test]
+    fn direct_float32_callback_renders_through_driver_buffers_without_scratch_copies() {
+        let block = 16;
+        let engine = loopback_engine(block);
+        let input: Vec<f32> = (0..block).map(|i| i as f32 * 0.01).collect();
+        let mut output = vec![-1.0f32; block];
+        let bufs = vec![
+            BufferInfo { is_input: 1, channel: 0, buffers: [input.as_ptr() as *mut c_void, null_mut()] },
+            BufferInfo { is_input: 0, channel: 0, buffers: [output.as_mut_ptr() as *mut c_void, null_mut()] },
+        ];
+        let mut st = fake_state(&engine, bufs, vec![ASIO_FLOAT32_LSB], vec![ASIO_FLOAT32_LSB], block);
+        unsafe { process_block(&mut st, 0, block, None) };
+        assert_eq!(output, input);
+        assert_eq!(st.in_ptrs[0], input.as_ptr());
+        assert_eq!(st.out_ptrs[0], output.as_mut_ptr());
+        assert!(st.scratch_in.iter().flatten().all(|&v| v == 777.0), "float32 input was copied into the scratch buffer");
+        assert!(st.scratch_out.iter().flatten().all(|&v| v == -777.0), "float32 output was copied through the scratch buffer");
+    }
+
+    #[test]
+    fn direct_callback_does_not_render_over_an_input_buffer_that_aliases_an_output() {
+        let block = 16;
+        let engine = loopback_engine(block);
+        let mut shared = vec![0.5f32; block];
+        let ptr = shared.as_mut_ptr();
+        let bufs = vec![
+            BufferInfo { is_input: 1, channel: 0, buffers: [ptr as *mut c_void, null_mut()] },
+            BufferInfo { is_input: 0, channel: 0, buffers: [ptr as *mut c_void, null_mut()] },
+        ];
+        let mut st = fake_state(&engine, bufs, vec![ASIO_FLOAT32_LSB], vec![ASIO_FLOAT32_LSB], block);
+        unsafe { process_block(&mut st, 0, block, None) };
+        assert!(shared.iter().all(|&v| v == 0.5));
+        assert_eq!(st.in_ptrs[0], ptr as *const f32);
+        assert_ne!(st.out_ptrs[0], ptr);
+        assert!(st.scratch_out[0].iter().all(|&v| v == 0.5));
+    }
+
+    #[test]
+    fn playback_route_still_fills_float32_output_buffers_directly() {
+        let block = 16;
+        let t = Instant::now();
+        let timing = Timing::new(48000.0, 0, 48000.0, 0);
+        let (mut writer, reader) = bridge::connect(1, 48000.0, block, timing);
+        for k in 0..20 {
+            writer.write(block, t + Duration::from_millis(k), |_, _| 0.25);
+        }
+        let engine = loopback_engine(block);
+        let mut output = vec![-1.0f32; block];
+        let bufs = vec![BufferInfo { is_input: 0, channel: 0, buffers: [output.as_mut_ptr() as *mut c_void, null_mut()] }];
+        let mut st = fake_state(&engine, bufs, Vec::new(), vec![ASIO_FLOAT32_LSB], block);
+        st.scratch_in = vec![vec![0.0; block]];
+        st.in_ptrs = st.scratch_in.iter().map(|b| b.as_ptr()).collect();
+        st.route = CallbackRoute::Playback(reader);
+        // The graph has no hardware input on this route, so the bridge feeds its scratch input.
+        // Run past the bridge's 2 ms fade-in before checking that the output is steady.
+        for i in 0..10 {
+            unsafe { process_block(&mut st, 0, block, Some(t + Duration::from_millis(25 + i))) };
+        }
+        assert!(output.iter().all(|&v| v == 0.25), "playback route output was {output:?}");
+        assert!(st.scratch_out[0].iter().all(|&v| v == -777.0));
+        assert_eq!(st.out_ptrs[0], output.as_mut_ptr());
+    }
+
+    #[test]
+    fn non_float32_callback_converts_through_scratch() {
+        let block = 16;
+        let engine = loopback_engine(block);
+        let input: Vec<i16> = (0..block).map(|i| (i as i16 - 8) * 2000).collect();
+        let mut output = vec![0i16; block];
+        let bufs = vec![
+            BufferInfo { is_input: 1, channel: 0, buffers: [input.as_ptr() as *mut c_void, null_mut()] },
+            BufferInfo { is_input: 0, channel: 0, buffers: [output.as_mut_ptr() as *mut c_void, null_mut()] },
+        ];
+        let mut st = fake_state(&engine, bufs, vec![16], vec![16], block);
+        unsafe { process_block(&mut st, 0, block, None) };
+        for (wrote, read) in input.iter().zip(&output) {
+            assert!((*wrote - *read).abs() <= 2, "wrote {wrote}, read {read}");
+        }
+        assert_ne!(st.scratch_in[0][0], 777.0);
+        assert_ne!(st.scratch_out[0][0], -777.0);
     }
 }

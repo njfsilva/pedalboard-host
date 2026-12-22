@@ -645,7 +645,7 @@ impl App {
                     ui.label(format!("Running: {} ({}), {} Hz, {} samples per buffer", i.name, i.backend, i.sample_rate, i.block));
                     ui.label(format!(
                         "Latency reported by the device: input {:.1} ms, output {:.1} ms; round trip about {:.1} ms",
-                        ms(i.in_latency as f64), ms(i.out_latency as f64), ms((i.in_latency + i.out_latency) as f64 + i.block as f64)
+                        ms(i.in_latency as f64), ms(i.out_latency as f64), ms(i.round_trip_samples() as f64)
                     ));
                 }
             } else {
