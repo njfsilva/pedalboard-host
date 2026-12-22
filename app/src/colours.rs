@@ -223,4 +223,45 @@ mod tests {
         assert_eq!(overlaid([255; 4], tick), [204, 199, 191, 255]);
         assert_eq!(overlaid([0, 0, 0, 0], tick), tick, "nothing underneath gives the top colour");
     }
+
+    #[test]
+    fn colour_schemes_round_trip_and_tolerate_bad_files() {
+        let mut s = Scheme::default();
+        s.colours[WINDOW_BG] = argb(0xFF112233);
+        let xml = s.to_xml();
+        assert!(xml.starts_with("<?xml"));
+        assert!(xml.contains("<Colour name=\"Window Background\" value=\"ff112233\"/>"));
+        let back = Scheme::from_xml(&xml, "custom").unwrap();
+        assert_eq!(back.name, "custom");
+        assert_eq!(to_argb(back.colours[WINDOW_BG]), 0xFF112233);
+        assert_eq!(back.straight(WINDOW_BG), [0x11, 0x22, 0x33, 0xFF]);
+        // Only known names and valid hex are accepted; missing colours keep the defaults.
+        let partial = r#"<Pedalboard2ColourScheme>
+            <Colour name="Text Colour" value="ff102030"/>
+            <Colour name="Nope" value="ff000000"/>
+            <Colour name="Plugin Border" value="zzz"/>
+        </Pedalboard2ColourScheme>"#;
+        let p = Scheme::from_xml(partial, "p").unwrap();
+        assert_eq!(to_argb(p.colours[TEXT]), 0xFF102030);
+        assert_eq!(p.colours[PLUGIN_BORDER], Scheme::default().colours[PLUGIN_BORDER]);
+        assert_eq!(p.name, "p");
+        assert!(Scheme::from_xml("<Other/>", "x").is_none());
+        assert!(Scheme::from_xml("not xml", "x").is_none());
+    }
+
+    #[test]
+    fn colour_maths_helpers_follow_juce_truncation_and_clamping() {
+        assert_eq!(with_alpha([1, 2, 3, 4], 0.5), [1, 2, 3, 128]);
+        assert_eq!(with_alpha([1, 2, 3, 4], 2.0), [1, 2, 3, 255]);
+        assert_eq!(with_alpha([1, 2, 3, 4], -1.0), [1, 2, 3, 0]);
+        assert_eq!(mult_alpha([1, 2, 3, 200], 0.5), [1, 2, 3, 100]);
+        assert_eq!(mult_alpha([1, 2, 3, 200], 2.0), [1, 2, 3, 255]);
+        assert_eq!(mult_brightness([0, 0, 0, 7], 0.5), [0, 0, 0, 7]);
+        assert_eq!(mult_brightness([100, 50, 25, 9], 0.5), [50, 25, 13, 9]);
+        assert_eq!(mult_brightness([100, 50, 25, 9], 4.0), [255, 128, 64, 9]);
+        assert_eq!(darker(Color32::from_rgb(200, 100, 50), 1.0).to_srgba_unmultiplied(), [100, 50, 25, 255]);
+        assert_eq!(brighter(Color32::from_rgb(100, 0, 200), 1.0).to_srgba_unmultiplied(), [177, 127, 227, 255]);
+        assert_eq!(draw([255, 128, 0, 128]).to_array(), [127, 64, 0, 128]);
+        assert_eq!(draw([10, 20, 30, 0]).to_array(), [0, 0, 0, 0]);
+    }
 }

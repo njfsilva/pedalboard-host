@@ -339,3 +339,60 @@ impl Drop for V3Ui {
         unsafe { release(self.frame as *mut c_void) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with(a: &[u8], b: &[u8], edits: &[u8], with_edit_tag: bool) -> Vec<u8> {
+        let mut out = STATE_TAG.to_vec();
+        out.extend_from_slice(&(a.len() as u32).to_le_bytes());
+        out.extend_from_slice(a);
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+        if with_edit_tag {
+            out.extend_from_slice(b"EDIT");
+        }
+        out.extend_from_slice(edits);
+        out
+    }
+
+    #[test]
+    fn saved_state_splits_processor_controller_and_queued_edits() {
+        let mut edits = Vec::new();
+        edits.extend_from_slice(&7u32.to_le_bytes());
+        edits.extend_from_slice(&0.75f64.to_le_bytes());
+        let data = state_with(b"abc", b"defg", &edits, true);
+        let (a, b, e) = split_state(&data).unwrap();
+        assert_eq!((a, b, e), (&b"abc"[..], &b"defg"[..], &edits[..]));
+
+        // No edits means the tail is empty, whether or not both chunks have data.
+        let no_edits = state_with(b"abc", b"", &[], false);
+        assert_eq!(split_state(&no_edits), Some((&b"abc"[..], &b""[..], &b""[..])));
+        let empty = state_with(b"", b"", &[], false);
+        assert_eq!(split_state(&empty), Some((&b""[..], &b""[..], &b""[..])));
+        // A tail without the EDIT tag is rejected.
+        let no_tag = state_with(b"a", b"", &edits, false);
+        assert_eq!(split_state(&no_tag), None);
+    }
+
+    #[test]
+    fn malformed_saved_state_is_rejected() {
+        assert_eq!(split_state(b"PBV3"), None);
+        assert_eq!(split_state(b"NOPE\x01\x00\x00\x00a"), None);
+        let mut short_a = STATE_TAG.to_vec();
+        short_a.extend_from_slice(&10u32.to_le_bytes());
+        short_a.extend_from_slice(b"ab");
+        assert_eq!(split_state(&short_a), None);
+        let mut short_b = state_with(b"a", b"", &[], false);
+        short_b.extend_from_slice(&[9, 0]);
+        assert_eq!(split_state(&short_b), None);
+        // Edits must be a whole number of 12-byte (id + f64) records.
+        let mut bad_len = state_with(b"a", b"", &[0u8; 11], true);
+        assert_eq!(split_state(&bad_len), None);
+        bad_len.truncate(bad_len.len() - 1);
+        assert_eq!(split_state(&bad_len), None);
+        // A zero-length state is valid only with the right tag and chunk framing.
+        assert_eq!(split_state(&state_with(b"", b"", &[], false)), Some((&b""[..], &b""[..], &b""[..])));
+    }
+}

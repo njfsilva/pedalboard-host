@@ -861,4 +861,138 @@ mod tests {
         assert_eq!(node.in_name(2, false), "param");
         assert_eq!(node.out_name(2, true), "param");
     }
+
+    fn ctx() -> Ctx {
+        Ctx { sample_rate: 48000.0, block: 256, dev_ins: 2, dev_outs: 2, window: Vec2::new(1024.0, 580.0), audio_in: true, midi_in: true, osc_in: true }
+    }
+
+    #[test]
+    fn default_io_boxes_sit_at_the_originals_scaled_positions() {
+        let w = Vec2::new(1024.0, 580.0);
+        assert_eq!(default_pos(AUDIO_IN, w), pos2(10.0, 10.0));
+        assert_eq!(default_pos(AUDIO_OUT, w), pos2(892.0, 10.0));
+        assert_eq!(default_pos(MIDI_IN, w), pos2(10.0, 120.0));
+        assert_eq!(default_pos(OSC_IN, w), pos2(10.0, 215.0));
+        assert_eq!(default_pos("Other", w), pos2(10.0, 10.0));
+        // Positions are written for 1024x580 and truncated to the real window.
+        let half = Vec2::new(512.0, 290.0);
+        assert_eq!(default_pos(AUDIO_OUT, half), pos2(446.0, 5.0));
+        assert_eq!(default_pos(OSC_IN, half), pos2(5.0, 107.0));
+
+        let g = Graph::new_default(&ctx());
+        let names: Vec<&str> = g.nodes.iter().map(|n| n.name()).collect();
+        assert_eq!(names, [AUDIO_IN, AUDIO_OUT, MIDI_IN, OSC_IN]);
+        let ai = g.nodes.iter().find(|n| n.name() == AUDIO_IN).unwrap();
+        let ao = g.nodes.iter().find(|n| n.name() == AUDIO_OUT).unwrap();
+        assert_eq!((ai.ins, ai.outs, ao.ins, ao.outs), (0, 2, 2, 0));
+        assert!(unsafe { ai.cell.processor() }.is_none());
+    }
+
+    #[test]
+    fn io_boxes_and_removed_nodes_clean_up_their_cables_and_mappings() {
+        let mut g = Graph::new_default(&ctx());
+        let level = g.add_builtin(Kind::Level, Pos2::ZERO, &ctx());
+        let ai = g.nodes.iter().find(|n| n.name() == AUDIO_IN).unwrap().id;
+        let ao = g.nodes.iter().find(|n| n.name() == AUDIO_OUT).unwrap().id;
+        assert!(g.connect(ai, 0, level, 0));
+        assert!(g.connect(level, 1, ao, 1));
+        g.midi_maps.push(MidiMap { node: level, param: 0, cc: 7, channel: 1, latch: false, lower: 0.0, upper: 1.0 });
+        g.osc_maps.push(OscMap { node: level, param: 0, index: 0, address: "/lvl".into() });
+        assert_eq!(g.remove(level).map(|n| n.id), Some(level));
+        assert!(g.remove(level).is_none());
+        assert!(g.conns.is_empty() && g.midi_maps.is_empty() && g.osc_maps.is_empty());
+
+        // Turning off MIDI Input in Misc Settings removes its box and its cables.
+        let midi = g.nodes.iter().find(|n| n.name() == MIDI_IN).unwrap().id;
+        let l2 = g.add_builtin(Kind::Level, Pos2::ZERO, &ctx());
+        assert!(g.connect(midi, MIDI_PIN, l2, MIDI_PIN));
+        let mut c = ctx();
+        c.midi_in = false;
+        let removed = g.ensure_io(&c);
+        assert_eq!(removed.iter().map(|n| n.id).collect::<Vec<_>>(), vec![midi]);
+        assert!(g.node(midi).is_none());
+        assert!(g.conns.is_empty());
+        c.audio_in = false;
+        assert_eq!(g.ensure_io(&c).len(), 1);
+        assert!(!g.nodes.iter().any(|n| matches!(n.kind, NodeKind::AudioIn)));
+        // Asking again changes nothing.
+        assert!(g.ensure_io(&c).is_empty());
+    }
+
+    #[test]
+    fn connections_reject_wrong_pin_types_duplicates_and_feedback_loops() {
+        let mut g = Graph::new_default(&ctx());
+        let ai = g.nodes.iter().find(|n| n.name() == AUDIO_IN).unwrap().id;
+        let ao = g.nodes.iter().find(|n| n.name() == AUDIO_OUT).unwrap().id;
+        let l1 = g.add_builtin(Kind::Level, Pos2::ZERO, &ctx());
+        let l2 = g.add_builtin(Kind::Level, Pos2::ZERO, &ctx());
+        assert!(g.connect(ai, 0, l1, 0));
+        assert!(!g.connect(ai, 0, l1, 0), "duplicate cables are refused");
+        assert!(!g.connect(ai, 0, ai, 0), "a box can't connect to itself");
+        assert!(!g.connect(ai, 0, l1, MIDI_PIN), "audio and param pins don't mix");
+        assert!(!g.connect(ai, 99, l1, 0), "out-of-range pins are refused");
+        assert!(!g.connect(ao, 0, l1, 0), "Audio Output has no output pins");
+        assert!(!g.connect(l1, 0, ai, 0), "Audio Input has no input pins");
+        assert!(g.connect(l1, 0, l2, 0));
+        assert!(g.connect(l2, 1, ao, 1));
+        assert!(!g.connect(l2, 0, l1, 0), "feedback loops are refused");
+
+        // MIDI Input's param pin toggles through the override rule.
+        let midi = g.nodes.iter().find(|n| n.name() == MIDI_IN).unwrap().id;
+        assert!(!g.midi_from_input(l1));
+        g.set_midi_from_input(l1, true);
+        assert!(g.midi_from_input(l1));
+        assert_eq!(g.conns.iter().filter(|c| **c == (midi, MIDI_PIN, l1, MIDI_PIN)).count(), 1);
+        g.set_midi_from_input(l1, true);
+        assert_eq!(g.conns.iter().filter(|c| **c == (midi, MIDI_PIN, l1, MIDI_PIN)).count(), 1, "enabling twice doesn't duplicate");
+        g.set_midi_from_input(l1, false);
+        assert!(!g.midi_from_input(l1));
+
+        // Shrinking the device to one active output drops cables on removed pins.
+        assert!(g.connect(l2, 0, ao, 0));
+        assert!(g.connect(l1, 1, ao, 1));
+        g.set_device_channels(2, 1);
+        assert_eq!(ao_node(&g).ins, 1);
+        assert!(!g.conns.iter().any(|c| c.2 == ao && c.3 == 1));
+        assert!(g.conns.iter().any(|c| c.2 == ao && c.3 == 0));
+    }
+
+    fn ao_node(g: &Graph) -> &Node {
+        g.nodes.iter().find(|n| n.name() == AUDIO_OUT).unwrap()
+    }
+
+    #[test]
+    fn builtin_state_midi_channel_bypass_and_cables_round_trip_through_patch_xml() {
+        let c = ctx();
+        let mut g = Graph::new_default(&c);
+        let ai = g.nodes.iter().find(|n| n.name() == AUDIO_IN).unwrap().id;
+        let ao = g.nodes.iter().find(|n| n.name() == AUDIO_OUT).unwrap().id;
+        let level = g.add_builtin(Kind::Level, Pos2::new(40.0, 60.0), &c);
+        assert!(g.connect(ai, 0, level, 0));
+        assert!(g.connect(level, 1, ao, 1));
+        {
+            let n = g.node_mut(level).unwrap();
+            n.set_param(0, 0.75);
+            n.midi_channel = 3;
+            n.osc_midi = "/lvl".into();
+            n.user_preset = Some((0, "Warm".into()));
+            n.set_bypass(true);
+            n.ui_x = 120;
+            n.ui_y = 80;
+            n.window_open = true;
+        }
+        let el = g.to_patch_el("Song", 123.45);
+        assert_eq!(el.get("name"), Some("Song"));
+        assert_eq!(el.get("tempo"), Some("123.45"));
+        let (mut back, errors) = Graph::from_patch_el(&El::parse(&el.to_document()).unwrap(), &c);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(back.conns, g.conns);
+        let n = back.node_mut(level).unwrap();
+        assert_eq!((n.pos.x, n.pos.y), (40.0, 60.0));
+        assert_eq!((n.midi_channel, n.osc_midi.as_str()), (3, "/lvl"));
+        assert_eq!((n.ui_x, n.ui_y, n.window_open), (120, 80, true));
+        assert!(n.bypassed());
+        assert_eq!(n.user_preset, Some((0, "Warm".into())));
+        assert!((n.param_value(0) - 0.75).abs() < 1e-6);
+    }
 }

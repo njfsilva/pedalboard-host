@@ -210,15 +210,23 @@ pub fn recent_sounds() -> Vec<String> {
     RECENT.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
+fn push_recent(list: &mut Vec<String>, path: &str, keep: usize) {
+    let path = path.trim();
+    if path.is_empty() {
+        return;
+    }
+    list.retain(|p| p != path);
+    list.insert(0, path.to_string());
+    list.truncate(keep);
+}
+
 pub fn remember_sound(path: &str) {
     let path = path.trim();
     if path.is_empty() {
         return;
     }
     if let Ok(mut g) = RECENT.lock() {
-        g.retain(|p| p != path);
-        g.insert(0, path.to_string());
-        g.truncate(RECENT_KEEP);
+        push_recent(&mut g, path, RECENT_KEEP);
     }
     RECENT_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
@@ -246,5 +254,93 @@ mod tests {
         assert!(!Settings::from_json(r#"{"start_in_tray":true}"#).unwrap().start_in_tray);
         assert!(Settings::default().use_tray_icon);
         assert!(Settings::from_json("{}").unwrap().use_tray_icon);
+    }
+
+    #[test]
+    fn defaults_and_json_round_trips_match_the_original() {
+        let d = Settings::default();
+        assert!(d.loop_patches && d.use_tray_icon && !d.start_in_tray && d.fixed_size_windows && d.auto_mappings_window);
+        assert!(!d.midi_program_change && !d.mmc_transport && !d.pdl_audio_settings && !d.ignore_pin_names && !d.windows_on_top);
+        assert!(d.audio_input && d.midi_input && d.osc_input);
+        assert_eq!(d.osc_port, 5678);
+        assert_eq!(d.colour_scheme, "default");
+        assert_eq!(d.vst3_folders, vec![r"C:\Program Files\Common Files\VST3".to_string()]);
+        assert_eq!(d.vst2_folders.len(), 4);
+        assert!(d.app_mappings.is_empty() && d.recent_sounds.is_empty());
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(!json.contains("app_mappings"), "empty application mappings are left out");
+        assert!(!json.contains("input_backend"), "empty input_backend is left out");
+        assert_eq!(Settings::from_json(&json).unwrap(), d);
+
+        let old = Settings::from_json(r#"{"loop_patches":false,"osc_port":6123,"vst2_folders":["D:\\VST"],"unknown_future_key":1}"#).unwrap();
+        assert!(!old.loop_patches);
+        assert_eq!(old.osc_port, 6123);
+        assert_eq!(old.vst2_folders, vec![r"D:\VST"]);
+        assert!(old.use_tray_icon, "missing newer fields take defaults");
+        assert!(old.recent_sounds.is_empty());
+        assert!(Settings::from_json("not json").is_err());
+        assert!(Settings::from_json("123").is_err());
+    }
+
+    #[test]
+    fn audio_system_switching_keeps_devices_on_the_right_side() {
+        let mut cfg = AudioConfig::default();
+        assert!(!cfg.output_asio() && !cfg.input_asio());
+        assert_eq!(cfg.input_channels, vec![0, 1]);
+        assert_eq!(cfg.output_channels, vec![0, 1]);
+        assert_eq!(cfg.sample_rate, 0.0);
+        assert_eq!(cfg.buffer_size, 0);
+
+        // An empty input_backend follows the output system.
+        cfg.backend = "ASIO".into();
+        assert!(cfg.output_asio() && cfg.input_asio());
+        cfg.input_backend = "Windows Audio".into();
+        assert!(cfg.output_asio() && !cfg.input_asio());
+        cfg.input_backend.clear();
+        assert!(cfg.input_asio());
+
+        // Both ASIO -> ASIO input / WASAPI output moves the chosen driver to the input side.
+        cfg.device = "Interface".into();
+        cfg.set_systems(true, false);
+        assert_eq!((cfg.input_device.as_str(), cfg.device.as_str()), ("Interface", ""));
+        assert_eq!((cfg.backend.as_str(), cfg.input_backend.as_str()), ("Windows Audio", "ASIO"));
+
+        // Changing the input system clears only the input device.
+        cfg.set_systems(false, false);
+        assert_eq!(cfg.input_device, "");
+        assert_eq!(cfg.input_backend, "");
+        let mut w = AudioConfig::default();
+        w.device = "Speakers".into();
+        w.set_systems(true, false);
+        assert_eq!((w.input_device.as_str(), w.device.as_str()), ("", "Speakers"));
+        assert_eq!((w.backend.as_str(), w.input_backend.as_str()), ("Windows Audio", "ASIO"));
+
+        // Changing the output system clears the output device.
+        w.set_systems(true, true);
+        assert_eq!((w.input_device.as_str(), w.backend.as_str(), w.input_backend.as_str()), ("", "ASIO", ""));
+
+        // Unknown backend strings count as Windows Audio; input_backend still decides the input.
+        let mut u = AudioConfig { backend: "DirectSound".into(), ..Default::default() };
+        assert!(!u.output_asio() && !u.input_asio());
+        u.input_backend = "ASIO".into();
+        assert!(u.input_asio());
+    }
+
+    #[test]
+    fn recent_sound_entries_are_trimmed_deduped_newest_first_and_capped() {
+        let mut list = vec!["old.wav".to_string()];
+        push_recent(&mut list, "  ", 3);
+        assert_eq!(list, ["old.wav"]);
+        push_recent(&mut list, " /a.wav ", 3);
+        push_recent(&mut list, "/b.wav", 3);
+        push_recent(&mut list, "/c.wav", 3);
+        assert_eq!(list, ["/c.wav", "/b.wav", "/a.wav"]);
+        // Picking an existing entry moves it to the front without duplicating it.
+        push_recent(&mut list, "/a.wav", 3);
+        assert_eq!(list, ["/a.wav", "/c.wav", "/b.wav"]);
+        push_recent(&mut list, "/d.wav", 3);
+        assert_eq!(list, ["/d.wav", "/a.wav", "/c.wav"]);
+        push_recent(&mut list, "/e.wav", 0);
+        assert!(list.is_empty());
     }
 }

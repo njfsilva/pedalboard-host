@@ -579,3 +579,59 @@ pub fn parse_hex(s: &str) -> Option<Tuid> {
     }
     Some(id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interface_ids_are_stored_in_windows_com_byte_order() {
+        assert_eq!(IID_FUNKNOWN, [0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+        // IComponent = E831FF31-F2D54301-928EBBEE-25697802.
+        assert_eq!(hex(&IID_COMPONENT), "31FF31E8D5F20143928EBBEE25697802");
+        assert_eq!(IID_COMPONENT, IID_COMPONENT);
+        assert_ne!(IID_COMPONENT, IID_AUDIO_PROCESSOR);
+    }
+
+    #[test]
+    fn wide_strings_are_read_and_written_terminated_and_truncated() {
+        assert_eq!(wstr(&[b'A' as u16, b'B' as u16, 0, b'C' as u16]), "AB");
+        assert_eq!(wstr(&[0xE9, 0]), "é");
+        assert_eq!(wstr(&[]), "");
+        let mut buf = [0xFFFFu16; 4];
+        unsafe { write_wstr(buf.as_mut_ptr(), 4, "abcdef") };
+        assert_eq!(wstr(&buf), "abc");
+        assert_eq!(buf[3], 0);
+        // A null pointer or zero capacity does nothing and doesn't panic.
+        unsafe {
+            write_wstr(buf.as_mut_ptr(), 0, "x");
+            write_wstr(std::ptr::null_mut(), 4, "x");
+        }
+        assert_eq!(wstr(&buf), "abc");
+    }
+
+    #[test]
+    fn hex_ids_round_trip_and_reject_short_non_hex_and_non_ascii_text() {
+        let id = [0u8, 1, 2, 15, 16, 17, 0x7F, 0x80, 0xFE, 0xFF, 10, 11, 12, 13, 14, 15];
+        let h = hex(&id);
+        assert_eq!(h.len(), 32);
+        assert_eq!(parse_hex(&h), Some(id));
+        assert_eq!(parse_hex(&format!("  {}  ", h.to_lowercase())), Some(id));
+        assert!(parse_hex("").is_none());
+        assert!(parse_hex(&h[..31]).is_none());
+        assert!(parse_hex(&format!("{h}0")).is_none());
+        let mut bad = h.clone();
+        bad.replace_range(0..2, "ZZ");
+        assert!(parse_hex(&bad).is_none());
+        // 32 bytes but not ASCII (16 two-byte characters).
+        assert!(parse_hex(&"é".repeat(16)).is_none());
+    }
+
+    #[test]
+    fn view_rect_reports_its_dimensions() {
+        let r = ViewRect { left: 10, top: 20, right: 110, bottom: 80 };
+        assert_eq!((r.width(), r.height()), (100, 60));
+        let empty = ViewRect::default();
+        assert_eq!((empty.width(), empty.height()), (0, 0));
+    }
+}

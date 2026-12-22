@@ -34,3 +34,44 @@ impl TapTempo {
         (bpm > 0.0).then_some(bpm)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn at(base: Instant, ms: u64) -> Instant {
+        base + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn tap_tempo_averages_the_last_four_taps_and_resets_after_a_pause() {
+        let base = Instant::now();
+        let mut t = TapTempo { start: base, taps: Vec::new() };
+        assert_eq!(t.tap(at(base, 0)), None);
+        assert!((t.tap(at(base, 500)).unwrap() - 120.0).abs() < 1e-9);
+        assert!((t.tap(at(base, 1000)).unwrap() - 120.0).abs() < 1e-9);
+        assert!((t.tap(at(base, 1500)).unwrap() - 120.0).abs() < 1e-9);
+        assert_eq!(t.taps.len(), 4);
+        // The fifth tap drops the first: gaps 500, 500, 250 ms -> 144 BPM.
+        assert!((t.tap(at(base, 1750)).unwrap() - 144.0).abs() < 1e-9);
+        assert_eq!(t.taps.len(), 4);
+        // More than 2 s of silence clears the history; the next tap sets no tempo yet.
+        assert_eq!(t.tap(at(base, 5000)), None);
+        assert_eq!(t.taps.len(), 1);
+        assert!((t.tap(at(base, 5600)).unwrap() - 100.0).abs() < 1e-9);
+        // Duplicate timestamps have no positive gap to average.
+        let mut d = TapTempo { start: base, taps: Vec::new() };
+        assert_eq!(d.tap(base), None);
+        assert_eq!(d.tap(base), None);
+        assert_eq!(d.taps.len(), 2);
+    }
+
+    #[test]
+    fn taps_before_the_epoch_do_not_go_backwards() {
+        let base = Instant::now();
+        let mut t = TapTempo { start: base, taps: Vec::new() };
+        assert_eq!(t.tap(base - Duration::from_millis(100)), None);
+        assert_eq!(t.taps[0], 0.0);
+    }
+}

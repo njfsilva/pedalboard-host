@@ -700,3 +700,219 @@ unsafe extern "system" fn events_add(this: *mut c_void, e: *mut Event) -> TResul
         FALSE
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_stream_reads_writes_seeks_and_grows() {
+        let s = MemStream::new(vec![1, 2, 3, 4]);
+        let p = s.ptr();
+        let mut buf = [0u8; 8];
+        let mut done = 0i32;
+        let mut pos = 0i64;
+        unsafe {
+            let vt = &**(p as *const *const BStreamVtbl);
+            assert_eq!((vt.read)(p, buf.as_mut_ptr() as *mut c_void, 2, &mut done), OK);
+            assert_eq!((done, &buf[..2]), (2, &[1, 2][..]));
+            assert_eq!((vt.read)(p, buf.as_mut_ptr() as *mut c_void, 8, &mut done), OK);
+            assert_eq!((done, &buf[..2]), (2, &[3, 4][..]));
+            assert_eq!((vt.tell)(p, &mut pos), OK);
+            assert_eq!(pos, 4);
+            assert_eq!((vt.seek)(p, 1, 0, &mut pos), OK);
+            assert_eq!(pos, 1);
+            assert_eq!((vt.seek)(p, 2, 1, &mut pos), OK);
+            assert_eq!(pos, 3);
+            assert_eq!((vt.seek)(p, -10, 1, &mut pos), OK);
+            assert_eq!(pos, 0);
+            assert_eq!((vt.seek)(p, -1, 2, &mut pos), OK);
+            assert_eq!(pos, 3);
+            assert_eq!((vt.seek)(p, 0, 7, &mut pos), INVALID_ARG);
+            let data = [9u8, 8, 7];
+            assert_eq!((vt.write)(p, data.as_ptr() as *mut c_void, 3, &mut done), OK);
+            assert_eq!(done, 3);
+            assert_eq!((vt.read)(p, std::ptr::null_mut(), 1, &mut done), INVALID_ARG);
+            assert_eq!((vt.write)(p, std::ptr::null_mut(), 1, &mut done), INVALID_ARG);
+            assert_eq!((vt.write)(p, buf.as_mut_ptr() as *mut c_void, -1, &mut done), INVALID_ARG);
+            assert_eq!((vt.tell)(p, std::ptr::null_mut()), INVALID_ARG);
+            assert_eq!((vt.seek)(p, 0, 0, std::ptr::null_mut()), OK);
+        }
+        assert_eq!(s.take(), vec![1, 2, 3, 9, 8, 7]);
+    }
+
+    #[test]
+    fn host_creates_message_and_attribute_objects_that_answer_com_calls() {
+        let host = host_context();
+        let host_vt = unsafe { &**(host as *const *const HostApplicationVtbl) };
+        let mut name = [0u16; 64];
+        unsafe { assert_eq!((host_vt.get_name)(host, name.as_mut_ptr()), OK) };
+        assert_eq!(wstr(&name), "Pedalboard Host");
+
+        let mut msg = null_mut();
+        let iid = IID_MESSAGE;
+        unsafe { assert_eq!((host_vt.create_instance)(host, &iid, &IID_MESSAGE, &mut msg), OK) };
+        assert!(!msg.is_null());
+        let msg_vt = unsafe { &**(msg as *const *const MessageVtbl) };
+        unsafe {
+            // The message handles its id and owns an attribute list.
+            let id = CString::new("hello").unwrap();
+            (msg_vt.set_message_id)(msg, id.as_ptr());
+            assert_eq!(CStr::from_ptr((msg_vt.get_message_id)(msg)), CStr::from_ptr(id.as_ptr()));
+            (msg_vt.set_message_id)(msg, std::ptr::null());
+            assert!((msg_vt.get_message_id)(msg).is_null());
+            let attrs = (msg_vt.get_attributes)(msg);
+            assert!(!attrs.is_null());
+            let av = &**(attrs as *const *const AttributeListVtbl);
+
+            let ki = CString::new("k_i").unwrap();
+            let mut i = 0i64;
+            assert_eq!((av.set_int)(attrs, ki.as_ptr(), -42), OK);
+            assert_eq!((av.get_int)(attrs, ki.as_ptr(), &mut i), OK);
+            assert_eq!(i, -42);
+            assert_eq!((av.get_int)(attrs, ki.as_ptr(), std::ptr::null_mut()), FALSE);
+            let mut f = 0f64;
+            assert_eq!((av.get_float)(attrs, ki.as_ptr(), &mut f), FALSE);
+            assert_eq!((av.set_int)(attrs, std::ptr::null(), 1), INVALID_ARG);
+            assert_eq!((av.get_int)(attrs, std::ptr::null(), &mut i), INVALID_ARG);
+
+            let kf = CString::new("k_f").unwrap();
+            assert_eq!((av.set_float)(attrs, kf.as_ptr(), 1.25), OK);
+            assert_eq!((av.get_float)(attrs, kf.as_ptr(), &mut f), OK);
+            assert_eq!(f, 1.25);
+            let missing = CString::new("missing").unwrap();
+            assert_eq!((av.get_float)(attrs, missing.as_ptr(), &mut f), FALSE);
+
+            let ks = CString::new("k_s").unwrap();
+            let src: Vec<u16> = "Hello\0".encode_utf16().collect();
+            assert_eq!((av.set_string)(attrs, ks.as_ptr(), src.as_ptr()), OK);
+            let mut small = [0xFFFFu16; 4];
+            assert_eq!((av.get_string)(attrs, ks.as_ptr(), small.as_mut_ptr(), (small.len() * 2) as u32), OK);
+            assert_eq!(wstr(&small), "Hel");
+            let mut full = [0u16; 16];
+            assert_eq!((av.get_string)(attrs, ks.as_ptr(), full.as_mut_ptr(), (full.len() * 2) as u32), OK);
+            assert_eq!(wstr(&full), "Hello");
+            assert_eq!((av.set_string)(attrs, ks.as_ptr(), std::ptr::null()), INVALID_ARG);
+
+            let kb = CString::new("k_b").unwrap();
+            let bytes = [1u8, 2, 3, 4];
+            assert_eq!((av.set_binary)(attrs, kb.as_ptr(), bytes.as_ptr() as *const c_void, bytes.len() as u32), OK);
+            let mut out_ptr: *const c_void = std::ptr::null();
+            let mut out_len = 0u32;
+            assert_eq!((av.get_binary)(attrs, kb.as_ptr(), &mut out_ptr, &mut out_len), OK);
+            assert_eq!(out_len as usize, 4);
+            let got = std::slice::from_raw_parts(out_ptr as *const u8, out_len as usize);
+            assert_eq!(got, &bytes[..]);
+            // An empty binary is allowed even with a null source pointer.
+            let ke = CString::new("k_e").unwrap();
+            assert_eq!((av.set_binary)(attrs, ke.as_ptr(), std::ptr::null(), 0), OK);
+            assert_eq!((av.get_binary)(attrs, ke.as_ptr(), &mut out_ptr, &mut out_len), OK);
+            assert_eq!(out_len, 0);
+
+            // Querying an unknown interface fails cleanly.
+            let mut out = msg;
+            assert_eq!((host_vt.query_interface)(host, &IID_COMPONENT, &mut out), NO_INTERFACE);
+            assert!(out.is_null());
+            assert_eq!((msg_vt.release)(msg), 0);
+        }
+    }
+
+    #[test]
+    fn component_handler_forwards_edits_and_restart_flags() {
+        let (to_audio, processing) = rtrb::RingBuffer::<(u32, f64)>::new(4);
+        let shared = Arc::new(Shared { to_audio: Mutex::new(to_audio), processing: Mutex::new(processing), restart: AtomicI32::new(0) });
+        let h = new_handler(shared.clone());
+        unsafe {
+            let vt = &**(h as *const *const ComponentHandlerVtbl);
+            assert_eq!((vt.begin_edit)(h, 1), OK);
+            assert_eq!((vt.perform_edit)(h, 7, 0.5), OK);
+            assert_eq!((vt.restart_component)(h, RESTART_LATENCY | RESTART_PARAM_TITLES), OK);
+            assert_eq!((vt.end_edit)(h, 1), OK);
+        }
+        assert_eq!(shared.restart.load(Relaxed), RESTART_LATENCY | RESTART_PARAM_TITLES);
+        assert_eq!(shared.processing.lock().unwrap().pop().ok(), Some((7, 0.5)));
+        unsafe { release(h) };
+    }
+
+    #[test]
+    fn parameter_changes_merge_points_keep_latest_values_and_are_bounded() {
+        let mut c = ParamChanges::new(2);
+        c.add(10, 0, 0.25);
+        c.add(10, 16, 0.75);
+        c.add(20, 0, 0.5);
+        c.add(20, 0, 0.6);
+        c.add(30, 0, 1.0); // no third queue exists
+        assert_eq!(c.last_values().collect::<Vec<_>>(), vec![(10, 0.75), (20, 0.6)]);
+        let p = c.ptr();
+        unsafe {
+            let vt = &**(p as *const *const ParameterChangesVtbl);
+            assert_eq!((vt.get_parameter_count)(p), 2);
+            assert!((vt.get_parameter_data)(p, 5).is_null());
+            let q = (vt.get_parameter_data)(p, 0) as *mut ParamQueue;
+            assert!(!q.is_null());
+            let qv = q as *mut c_void;
+            let qvt = &**(q as *const *const ParamValueQueueVtbl);
+            assert_eq!((qvt.get_parameter_id)(qv), 10);
+            assert_eq!((qvt.get_point_count)(qv), 2);
+            let (mut off, mut val) = (0, 0.0);
+            assert_eq!((qvt.get_point)(qv, 1, &mut off, &mut val), OK);
+            assert_eq!((off, val), (16, 0.75));
+            assert_eq!((qvt.get_point)(qv, 2, &mut off, &mut val), INVALID_ARG);
+            let mut idx = -1;
+            // An earlier or same-time point replaces the latest point.
+            assert_eq!((qvt.add_point)(qv, 10, 0.1, &mut idx), OK);
+            assert_eq!((idx, (qvt.get_point_count)(qv)), (1, 2));
+            for i in 0..20 {
+                assert_eq!((qvt.add_point)(qv, 100 + i, i as f64, &mut idx), OK);
+            }
+            assert_eq!((qvt.get_point_count)(qv), MAX_POINTS as i32);
+            assert_eq!(idx, MAX_POINTS as i32 - 1);
+            assert_eq!((qvt.get_point)(qv, MAX_POINTS as i32 - 1, &mut off, &mut val), OK);
+            assert_eq!((off, val), (119, 19.0));
+            let mut id = 20u32;
+            let mut index: i32 = -1;
+            let q20 = (vt.add_parameter_data)(p, &id, &mut index) as *mut ParamQueue;
+            assert!(!q20.is_null());
+            assert_eq!(index, 1);
+            let q20v = q20 as *mut c_void;
+            let q20vt = &**(q20 as *const *const ParamValueQueueVtbl);
+            assert_eq!((q20vt.get_parameter_id)(q20v), 20);
+            id = 40;
+            assert!((vt.add_parameter_data)(p, &id, &mut index).is_null());
+            assert!((vt.add_parameter_data)(p, std::ptr::null(), &mut index).is_null());
+        }
+    }
+
+    #[test]
+    fn event_list_caps_its_preallocated_storage_and_clears() {
+        fn ev(kind: u16) -> Event {
+            Event { bus_index: 0, sample_offset: 0, ppq_position: 0.0, flags: 0, kind, body: EventBody { raw: [0; 3] } }
+        }
+        let mut l = EventList::new(2);
+        let cap = l.events.capacity();
+        assert!(cap >= 2);
+        for i in 1..=cap as u16 {
+            l.push(ev(i));
+        }
+        l.push(ev(999));
+        assert_eq!(l.events().len(), cap);
+        assert_eq!(l.events().last().unwrap().kind, cap as u16);
+        let p = l.ptr();
+        unsafe {
+            let vt = &**(p as *const *const EventListVtbl);
+            assert_eq!((vt.get_event_count)(p), cap as i32);
+            let mut out = ev(0);
+            assert_eq!((vt.get_event)(p, 1, &mut out), OK);
+            assert_eq!(out.kind, 2);
+            assert_eq!((vt.get_event)(p, -1, &mut out), INVALID_ARG);
+            assert_eq!((vt.get_event)(p, cap as i32, &mut out), INVALID_ARG);
+            assert_eq!((vt.add_event)(p, std::ptr::null_mut()), INVALID_ARG);
+            let mut e = ev(4);
+            assert_eq!((vt.add_event)(p, &mut e), FALSE);
+            l.clear();
+            assert_eq!((vt.add_event)(p, &mut e), OK);
+            assert_eq!((vt.get_event_count)(p), 1);
+            assert_eq!(l.events()[0].kind, 4);
+        }
+    }
+}

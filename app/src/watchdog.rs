@@ -183,3 +183,29 @@ pub fn watch(hwnd: isize) {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hang_notes_name_every_stage_and_guards_restore_the_previous_one() {
+        assert_eq!(Stage::text(Stage::Frame as u8), "building the main window's frame");
+        assert_eq!(Stage::text(Stage::AudioDevice as u8), "opening or restarting the audio device");
+        assert_eq!(Stage::text(Stage::PluginLoad as u8), "loading a plugin");
+        assert_eq!(Stage::text(Stage::PluginEditor as u8), "opening a plugin window");
+        assert_eq!(Stage::text(Stage::PluginIdle as u8), "passing values to plugins");
+        assert_eq!(Stage::text(Stage::PluginWindowIdle as u8), "letting a VST2 plugin window redraw (its idle call)");
+        for s in [Stage::Idle, Stage::Frame, Stage::AudioDevice, Stage::PluginLoad, Stage::PluginEditor, Stage::PluginIdle, Stage::PluginWindowIdle] {
+            assert!(!Stage::text(s as u8).is_empty());
+        }
+        assert_eq!(Stage::text(200), Stage::text(Stage::Idle as u8));
+        set_stage(Stage::PluginLoad);
+        let g = enter(Stage::AudioDevice);
+        assert_eq!(STAGE.load(Relaxed), Stage::AudioDevice as u8);
+        drop(g);
+        assert_eq!(STAGE.load(Relaxed), Stage::PluginLoad as u8);
+        set_stage(Stage::Idle);
+        watch(0);
+    }
+}

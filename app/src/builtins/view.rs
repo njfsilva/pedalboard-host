@@ -712,7 +712,8 @@ fn number_label(ui: &mut Ui, r: Rect, id: Id, text: &str, f: FontId, col: Color3
 
 #[cfg(test)]
 mod tests {
-    use super::parse_num;
+    use super::{parse_num, Kind};
+    use egui::vec2;
 
     #[test]
     fn typed_numbers_read_like_juce() {
@@ -720,5 +721,25 @@ mod tests {
         assert_eq!(parse_num("1.5x"), 1.5);
         assert_eq!(parse_num("abc"), 0.0);
         assert_eq!(parse_num("inf"), 0.0);
+        assert_eq!(parse_num(""), 0.0);
+        assert_eq!(parse_num("   -2.5 dB"), -2.5);
+        assert_eq!(parse_num("+3"), 3.0);
+        assert_eq!(parse_num("1e2"), 100.0);
+        assert_eq!(parse_num(".5x"), 0.5);
+        assert_eq!(parse_num("1,5"), 1.0);
+        assert_eq!(parse_num("NaN"), 0.0);
+        assert_eq!(parse_num("∞"), 0.0);
+        assert_eq!(parse_num("1e"), 1.0);
+    }
+
+    #[test]
+    fn editor_sizes_match_the_original_constructors() {
+        assert_eq!(Kind::Level.editor_size(), vec2(192.0, 192.0));
+        assert_eq!(Kind::OutputToggle.editor_size(), vec2(192.0, 192.0));
+        assert_eq!(Kind::VuMeter.editor_size(), vec2(128.0, 256.0));
+        assert_eq!(Kind::FilePlayer.editor_size(), vec2(600.0, 200.0));
+        assert_eq!(Kind::Recorder.editor_size(), vec2(600.0, 200.0));
+        assert_eq!(Kind::Metronome.editor_size(), vec2(400.0, 200.0));
+        assert_eq!(Kind::Looper.editor_size(), vec2(500.0, 300.0));
     }
 }

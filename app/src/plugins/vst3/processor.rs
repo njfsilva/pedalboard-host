@@ -309,5 +309,33 @@ mod tests {
         assert_eq!(legacy_midi_cc(MidiCcOut { control_number: 131, channel: 0, value: 60, value2: 99 }), Some((0xA0, 60, 99, 3)));
         assert_eq!(legacy_midi_cc(MidiCcOut { control_number: 139, channel: 0, value: 0, value2: 0 }), Some((0xFC, 0, 0, 1)));
         assert_eq!(legacy_midi_cc(MidiCcOut { control_number: 255, channel: 0, value: 0, value2: 0 }), None);
+        // System messages 132-140 and the 7-bit masks on channel/data bytes.
+        let m = |control_number, channel, value, value2| MidiCcOut { control_number, channel, value, value2 };
+        assert_eq!(legacy_midi_cc(m(7, 0xFF, 0xFF, 0x81)), Some((0xBF, 7, 0x7F, 3)));
+        assert_eq!(legacy_midi_cc(m(128, 0x12, 0xFF, 0x7F)), Some((0xD2, 0x7F, 0, 2)));
+        assert_eq!(legacy_midi_cc(m(132, 0, 9, 0)), Some((0xF1, 9, 0, 2)));
+        assert_eq!(legacy_midi_cc(m(133, 0, 9, 0)), Some((0xF3, 9, 0, 2)));
+        assert_eq!(legacy_midi_cc(m(134, 0, 1, 2)), Some((0xF2, 1, 2, 3)));
+        assert_eq!(legacy_midi_cc(m(135, 0, 0, 0)), None);
+        assert_eq!(legacy_midi_cc(m(136, 0, 0, 0)), Some((0xF6, 0, 0, 1)));
+        assert_eq!(legacy_midi_cc(m(137, 0, 0, 0)), Some((0xFA, 0, 0, 1)));
+        assert_eq!(legacy_midi_cc(m(138, 0, 0, 0)), Some((0xFB, 0, 0, 1)));
+        assert_eq!(legacy_midi_cc(m(140, 0, 0, 0)), Some((0xFE, 0, 0, 1)));
+        assert_eq!(legacy_midi_cc(m(141, 0, 0, 0)), None);
+    }
+
+    #[test]
+    fn bus_tables_lay_out_channel_pointers_in_bus_order() {
+        let mut ptrs = [1 as *mut f32, 2 as *mut f32, 3 as *mut f32, 4 as *mut f32];
+        let base = ptrs.as_mut_ptr();
+        let buses = bus_table(&[2, 0, 1], &mut ptrs);
+        assert_eq!(buses.len(), 3);
+        assert_eq!(buses.iter().map(|b| b.num_channels).collect::<Vec<_>>(), vec![2, 0, 1]);
+        assert!(buses.iter().all(|b| b.silence_flags == 0));
+        assert_eq!(buses[0].buffers, base);
+        assert_eq!(buses[1].buffers, unsafe { base.add(2) });
+        assert_eq!(buses[2].buffers, unsafe { base.add(2) });
+        let empty = bus_table(&[], &mut ptrs);
+        assert!(empty.is_empty());
     }
 }

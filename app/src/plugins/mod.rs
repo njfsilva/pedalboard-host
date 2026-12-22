@@ -267,3 +267,116 @@ pub(crate) fn c_text(buf: &[u8]) -> String {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     String::from_utf8_lossy(&buf[..end]).trim().to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "pedalhost-plugins-test-{}-{}-{tag}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn info(format: &str, uid: &str, file: &str) -> PluginInfo {
+        PluginInfo { name: "p".into(), format: format.into(), uid: uid.into(), file: file.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn plugin_identity_matches_case_insensitively_and_by_file_name() {
+        let a = info("VST", "ABC123", r"C:\Plugins\Comp.dll");
+        let renamed = info("vst", "abc123", r"C:\Old Folder\COMP.DLL");
+        assert!(a.same_plugin(&renamed));
+        assert!(a.same_plugin(&a));
+        // A different uid, format or file is a different plugin.
+        assert!(!a.same_plugin(&info("VST", "ABC124", r"C:\Plugins\Comp.dll")));
+        assert!(!a.same_plugin(&info("VST3", "ABC123", r"C:\Plugins\Comp.dll")));
+        assert!(!a.same_plugin(&info("VST", "ABC123", r"C:\Plugins\Other.dll")));
+    }
+
+    #[test]
+    fn menu_category_uses_the_first_sub_category_then_a_default() {
+        let p = PluginInfo { category: "Fx|Dynamics|Compressor".into(), ..Default::default() };
+        assert_eq!(p.menu_category(), "Fx");
+        assert_eq!(PluginInfo { category: "  |Other".into(), ..Default::default() }.menu_category(), "Effect");
+        assert_eq!(PluginInfo { category: String::new(), is_instrument: true, ..Default::default() }.menu_category(), "Instrument");
+        assert_eq!(PluginInfo::default().menu_category(), "Effect");
+        assert_eq!(PluginInfo { category: "Synth".into(), is_instrument: true, ..Default::default() }.menu_category(), "Synth");
+    }
+
+    #[test]
+    fn file_names_and_nul_terminated_plugin_text_are_cleaned() {
+        assert_eq!(file_name(r"C:\a\b\My Plugin.vst3"), "My Plugin.vst3");
+        assert_eq!(file_name("plain.dll"), "plain.dll");
+        assert_eq!(file_name(""), "");
+        assert_eq!(c_text(b"hello\0junk"), "hello");
+        assert_eq!(c_text(b"  no nul  "), "no nul");
+        assert_eq!(c_text(b""), "");
+        assert_eq!(c_text(&[0xC3, 0xA9, 0]), "é");
+        assert_eq!(c_text(b"\0later"), "");
+    }
+
+    #[test]
+    fn vst3_detection_and_missing_or_unknown_formats_are_reported() {
+        assert!(is_vst3(Path::new("x.VST3")));
+        assert!(is_vst3(Path::new(r"C:\Plugins\Amp.vst3")));
+        assert!(!is_vst3(Path::new("x.dll")));
+        assert!(!is_vst3(Path::new("vst3")));
+        assert!(!is_vst3(Path::new("x.vst3.bak")));
+
+        let dir = tmp_dir("instantiate");
+        let missing = info("VST", "1", &dir.join("missing.dll").display().to_string());
+        let e = match instantiate(&missing, 48000.0, 128) {
+            Ok(_) => panic!("a missing file cannot load"),
+            Err(e) => e,
+        };
+        assert!(e.starts_with("Could not locate file:"), "{e}");
+        let path = dir.join("fake.dll");
+        std::fs::write(&path, b"").unwrap();
+        let unsupported = info("AU", "1", &path.display().to_string());
+        let e = match instantiate(&unsupported, 48000.0, 0) {
+            Ok(_) => panic!("an unsupported format must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(e, "Unsupported plugin format: AU");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn candidates_find_vst2_dlls_and_vst3_files_without_entering_bundles() {
+        let root = tmp_dir("candidates");
+        let vst2 = root.join("vst2");
+        let vst3 = root.join("vst3");
+        for d in [vst2.join("Sub"), vst2.join("Bundle.vst3"), vst3.join("Nested"), vst3.join("B.vst3").join("Contents").join("x86_64-win")] {
+            std::fs::create_dir_all(&d).unwrap();
+        }
+        std::fs::write(vst2.join("Top.dll"), b"").unwrap();
+        std::fs::write(vst2.join("Sub").join("Deep.DLL"), b"").unwrap();
+        std::fs::write(vst2.join("not.dll.txt"), b"").unwrap();
+        std::fs::write(vst2.join("Bundle.vst3").join("Inside.dll"), b"").unwrap();
+        std::fs::write(vst2.join("Plugin.vst3"), b"").unwrap();
+        std::fs::write(vst3.join("A.vst3"), b"").unwrap();
+        std::fs::write(vst3.join("Nested").join("N.vst3"), b"").unwrap();
+        std::fs::write(vst3.join("B.vst3").join("Contents").join("x86_64-win").join("B.vst3"), b"").unwrap();
+        std::fs::write(vst3.join("B.vst3").join("Contents").join("x86_64-win").join("Ignored.dll"), b"").unwrap();
+
+        let out = candidates(&[vst2.display().to_string(), root.join("missing").display().to_string()], &[vst3.display().to_string()]);
+        let rel: Vec<String> = out.iter().map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/")).collect();
+        assert_eq!(rel, [
+            "vst2/Sub/Deep.DLL",
+            "vst2/Top.dll",
+            "vst3/A.vst3",
+            "vst3/B.vst3",
+            "vst3/Nested/N.vst3",
+        ]);
+        assert!(candidates(&[root.join("nope").display().to_string()], &[]).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

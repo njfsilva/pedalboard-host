@@ -31,6 +31,14 @@ enum Act {
     Clear,
 }
 
+fn merge_plugins(known: &mut Vec<plugins::PluginInfo>, found: Vec<plugins::PluginInfo>) {
+    for p in found {
+        known.retain(|o| !o.same_plugin(&p));
+        known.push(p);
+    }
+    known.sort_by_key(|p| p.name.to_lowercase());
+}
+
 impl App {
     fn start_plugin_scan(&mut self, files: Vec<PathBuf>) {
         let ctx = self.egui_ctx.clone();
@@ -84,11 +92,7 @@ impl App {
 
     /// Adds newly found plugins to the known list, in place of older entries for the same plugin.
     pub(crate) fn remember_plugins(&mut self, found: Vec<plugins::PluginInfo>) {
-        for p in found {
-            self.settings.plugins.retain(|o| !o.same_plugin(&p));
-            self.settings.plugins.push(p);
-        }
-        self.settings.plugins.sort_by_key(|p| p.name.to_lowercase());
+        merge_plugins(&mut self.settings.plugins, found);
         self.settings.save();
     }
 
@@ -244,5 +248,38 @@ impl App {
             }
             self.dlg.plugins = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(name: &str, format: &str, uid: &str, file: &str) -> plugins::PluginInfo {
+        plugins::PluginInfo { name: name.into(), format: format.into(), uid: uid.into(), file: file.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn rescanning_replaces_matches_by_plugin_identity_and_sorts_by_name() {
+        let mut known = vec![
+            info("zeta", "VST", "1A", r"C:\Plugins\Zeta.dll"),
+            info("beta", "VST", "2B", r"C:\Plugins\Beta.dll"),
+            info("delta", "VST3", "3C", r"C:\Program Files\Common Files\VST3\Delta.vst3"),
+        ];
+        // Case-insensitive format, uid and file name identify the same plugin; a new folder
+        // still replaces the old entry.
+        merge_plugins(
+            &mut known,
+            vec![
+                info("Alpha", "vst", "1a", r"D:\Moved\ZETA.DLL"),
+                info("gamma", "VST3", "4D", r"C:\VST3\Gamma.vst3"),
+                info("gamma NEW", "VST3", "4d", r"C:\VST3\Gamma.vst3"),
+            ],
+        );
+        assert_eq!(known.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Alpha", "beta", "delta", "gamma NEW"]);
+        assert_eq!(known[0].file, r"D:\Moved\ZETA.DLL");
+        // Different uid or format stays a separate entry.
+        merge_plugins(&mut known, vec![info("Another", "VST", "99", r"C:\Plugins\Zeta.dll")]);
+        assert_eq!(known.iter().filter(|p| p.name == "Alpha" || p.name == "Another").count(), 2);
     }
 }

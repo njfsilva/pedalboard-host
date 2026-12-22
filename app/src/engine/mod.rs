@@ -893,3 +893,370 @@ impl Engine {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct Seen {
+        calls: AtomicUsize,
+        params: Mutex<Vec<(i32, f32)>>,
+        midi: Mutex<Vec<MidiEvent>>,
+    }
+
+    impl Seen {
+        fn last_param(&self, index: i32) -> Option<f32> {
+            self.params.lock().unwrap().iter().rev().find(|(i, _)| *i == index).map(|(_, v)| *v)
+        }
+    }
+
+    struct Probe {
+        gain: f32,
+        seen: Arc<Seen>,
+        emit: Vec<MidiEvent>,
+    }
+
+    impl Processor for Probe {
+        fn prepare(&mut self, _sample_rate: f64, _max_block: usize) {}
+
+        fn process(&mut self, a: &ProcessArgs) {
+            self.seen.calls.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut m) = self.seen.midi.lock() {
+                m.extend_from_slice(a.midi_in);
+            }
+            for i in 0..a.outputs.len() {
+                let d = a.output(i);
+                if i < a.inputs.len() {
+                    let s = a.input(i);
+                    for (o, &x) in d.iter_mut().zip(s) {
+                        *o = x * self.gain;
+                    }
+                } else {
+                    d.fill(0.0);
+                }
+            }
+        }
+
+        fn set_parameter(&mut self, index: i32, value: f32) {
+            self.seen.params.lock().unwrap().push((index, value));
+        }
+
+        fn drain_midi(&mut self, out: &mut [MidiEvent]) -> usize {
+            let n = self.emit.len().min(out.len());
+            out[..n].copy_from_slice(&self.emit[..n]);
+            n
+        }
+    }
+
+    fn nd(cell: Arc<NodeCell>, kind: StepKind, ins: usize, outs: usize) -> NodeDesc {
+        NodeDesc { cell, kind, ins, outs, midi_channel: 0, osc_midi: 0, has_osc_midi: false }
+    }
+
+    fn probe_cell(id: u32, gain: f32, emit: Vec<MidiEvent>, seen: &Arc<Seen>) -> Arc<NodeCell> {
+        NodeCell::new(id, Some(Box::new(Probe { gain, seen: seen.clone(), emit })))
+    }
+
+    fn render(engine: &Engine, inputs: &[Vec<f32>], outs: usize, frames: usize) -> Vec<Vec<f32>> {
+        let mut out = vec![vec![0.0f32; frames]; outs];
+        let ip: Vec<*const f32> = inputs.iter().map(|v| v.as_ptr()).collect();
+        let op: Vec<*mut f32> = out.iter_mut().map(|v| v.as_mut_ptr()).collect();
+        let mut rt = engine.runtime.lock().unwrap();
+        unsafe { rt.process(&ip, &op, frames) };
+        out
+    }
+
+    fn send_midi(engine: &Engine, events: &[[u8; 3]]) {
+        let mut tx = engine.midi_tx.lock().unwrap();
+        for b in events {
+            tx.push(MidiEvent::new(b).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn plan_processes_audio_in_order_bypasses_and_sums_inputs() {
+        let mut engine = Engine::new();
+        let seen1 = Arc::new(Seen::default());
+        let seen2 = Arc::new(Seen::default());
+        let cell1 = probe_cell(1, 3.0, Vec::new(), &seen1);
+        let cell2 = probe_cell(2, 2.0, Vec::new(), &seen2);
+        let audio_in = NodeCell::new(0, None);
+        let audio_out = NodeCell::new(3, None);
+        let mut g = GraphDesc::default();
+        // Nodes are deliberately out of order to exercise the topological sort.
+        g.nodes = vec![
+            nd(audio_out.clone(), StepKind::AudioOut, 0, 0),
+            nd(cell2.clone(), StepKind::Proc, 1, 1),
+            nd(cell1.clone(), StepKind::Proc, 1, 1),
+            nd(audio_in.clone(), StepKind::AudioIn, 0, 0),
+        ];
+        g.conns = vec![(0, 0, 1, 0), (1, 0, 2, 0), (2, 0, 3, 0)];
+        engine.set_plan(Plan::build(&g, 16, 1, 1));
+
+        // 40 frames over a 16-sample plan splits into 16 + 16 + 8.
+        let out = render(&engine, &[vec![0.25; 40]], 1, 40);
+        assert!(out[0].iter().all(|&v| (v - 1.5).abs() < 1e-6), "{:?}", &out[0][..4]);
+        assert_eq!((seen1.calls.load(Ordering::Relaxed), seen2.calls.load(Ordering::Relaxed)), (3, 3));
+
+        // A bypassed processor copies its input straight to its output.
+        cell1.bypass.store(true, Ordering::Relaxed);
+        let out = render(&engine, &[vec![0.25; 16]], 1, 16);
+        assert!(out[0].iter().all(|&v| (v - 0.5).abs() < 1e-6));
+        cell1.bypass.store(false, Ordering::Relaxed);
+
+        // Two cables into one input are summed before the processor.
+        let seen_a = Arc::new(Seen::default());
+        let seen_b = Arc::new(Seen::default());
+        let src_a = probe_cell(10, 1.0, Vec::new(), &seen_a);
+        let src_b = probe_cell(11, 2.0, Vec::new(), &seen_b);
+        let sum = probe_cell(12, 1.0, Vec::new(), &Arc::new(Seen::default()));
+        let audio_out2 = NodeCell::new(13, None);
+        let mut g2 = GraphDesc::default();
+        g2.nodes = vec![
+            nd(audio_in, StepKind::AudioIn, 0, 0),
+            nd(src_a, StepKind::Proc, 1, 1),
+            nd(src_b, StepKind::Proc, 1, 1),
+            nd(sum, StepKind::Proc, 1, 1),
+            nd(audio_out2, StepKind::AudioOut, 0, 0),
+        ];
+        g2.conns = vec![(0, 0, 10, 0), (0, 0, 11, 0), (10, 0, 12, 0), (11, 0, 12, 0), (12, 0, 13, 0)];
+        engine.set_plan(Plan::build(&g2, 16, 1, 1));
+        let out = render(&engine, &[vec![0.25; 8]], 1, 8);
+        assert!(out[0].iter().all(|&v| (v - 0.75).abs() < 1e-6));
+    }
+
+    #[test]
+    fn a_feedback_loop_does_not_hang_or_recurse() {
+        let mut engine = Engine::new();
+        let seen1 = Arc::new(Seen::default());
+        let seen2 = Arc::new(Seen::default());
+        let c1 = probe_cell(1, 2.0, Vec::new(), &seen1);
+        let c2 = probe_cell(2, 3.0, Vec::new(), &seen2);
+        let audio_in = NodeCell::new(0, None);
+        let audio_out = NodeCell::new(3, None);
+        let mut g = GraphDesc::default();
+        g.nodes = vec![
+            nd(audio_in, StepKind::AudioIn, 0, 0),
+            nd(c1, StepKind::Proc, 1, 1),
+            nd(c2, StepKind::Proc, 1, 1),
+            nd(audio_out, StepKind::AudioOut, 0, 0),
+        ];
+        g.conns = vec![(0, 0, 1, 0), (1, 0, 2, 0), (2, 0, 3, 0), (2, 0, 1, 0)];
+        engine.set_plan(Plan::build(&g, 16, 1, 1));
+        let out = render(&engine, &[vec![0.25; 8]], 1, 8);
+        assert!(out[0].iter().all(|&v| v.is_finite()));
+        assert_eq!((seen1.calls.load(Ordering::Relaxed), seen2.calls.load(Ordering::Relaxed)), (0, 0));
+    }
+
+    fn build_midi_route(a_chan: u8, b_chan: u8) -> (GraphDesc, Arc<Seen>, Arc<Seen>) {
+        let seen_a = Arc::new(Seen::default());
+        let seen_b = Arc::new(Seen::default());
+        let a = probe_cell(2, 1.0, vec![MidiEvent::new(&[0x92, 60, 100]).unwrap()], &seen_a);
+        let b = probe_cell(3, 1.0, Vec::new(), &seen_b);
+        let mut na = nd(a, StepKind::Proc, 0, 0);
+        na.midi_channel = a_chan;
+        let mut nb = nd(b, StepKind::Proc, 0, 0);
+        nb.midi_channel = b_chan;
+        let mut g = GraphDesc::default();
+        g.nodes = vec![nd(NodeCell::new(1, None), StepKind::MidiIn, 0, 0), na, nb];
+        g.conns = vec![(1, MIDI_PIN, 2, MIDI_PIN), (2, MIDI_PIN, 3, MIDI_PIN)];
+        (g, seen_a, seen_b)
+    }
+
+    #[test]
+    fn midi_routes_from_the_input_through_plugins_with_channel_filters() {
+        let mut engine = Engine::new();
+        let (g, seen_a, seen_b) = build_midi_route(2, 0);
+        engine.set_plan(Plan::build(&g, 16, 0, 0));
+        send_midi(&engine, &[[0x92, 62, 52], [0x91, 60, 50], [0xF8, 0, 0]]);
+        render(&engine, &[], 0, 8);
+        let got_a: Vec<u8> = seen_a.midi.lock().unwrap().iter().map(|e| e.data[1]).collect();
+        assert_eq!(got_a, vec![60], "only matching-channel notes and no system messages pass a channel filter");
+        let got_b: Vec<[u8; 3]> = seen_b.midi.lock().unwrap().iter().map(|e| e.data).collect();
+        assert_eq!(got_b, vec![[0x92, 60, 100]], "a plugin's forwarded output reaches the next plugin on Omni");
+
+        // A later plugin on a different channel drops the forwarded note.
+        let (g4, _a4, b4) = build_midi_route(2, 4);
+        engine.set_plan(Plan::build(&g4, 16, 0, 0));
+        send_midi(&engine, &[[0x91, 60, 50]]);
+        render(&engine, &[], 0, 8);
+        assert!(b4.midi.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn midi_cc_maps_to_parameter_ranges_latches_and_bypass() {
+        let mut engine = Engine::new();
+        let seen = Arc::new(Seen::default());
+        let cell = probe_cell(2, 1.0, Vec::new(), &seen);
+        let mut g = GraphDesc::default();
+        g.nodes = vec![nd(NodeCell::new(1, None), StepKind::MidiIn, 0, 0), nd(cell.clone(), StepKind::Proc, 0, 0)];
+        g.conns = vec![(1, MIDI_PIN, 2, MIDI_PIN)];
+        g.midi_maps = vec![
+            MidiMap { node: 2, param: 5, cc: 7, channel: 1, latch: false, lower: 0.2, upper: 0.8 },
+            MidiMap { node: 2, param: 3, cc: 20, channel: 1, latch: true, lower: 0.25, upper: 0.75 },
+            MidiMap { node: 2, param: -1, cc: 64, channel: 0, latch: true, lower: 0.0, upper: 1.0 },
+            MidiMap { node: 999, param: 1, cc: 1, channel: 0, latch: false, lower: 0.0, upper: 1.0 },
+        ];
+        engine.set_plan(Plan::build(&g, 16, 0, 0));
+
+        send_midi(&engine, &[[0xB0, 7, 127]]);
+        render(&engine, &[], 0, 8);
+        assert_eq!(seen.last_param(5), Some(0.8));
+        // Noon on another channel or another controller leaves it alone.
+        send_midi(&engine, &[[0xB1, 7, 0], [0xB1, 7, 127], [0xB0, 8, 0]]);
+        render(&engine, &[], 0, 8);
+        assert_eq!(seen.last_param(5), Some(0.8));
+        send_midi(&engine, &[[0xB0, 7, 64]]);
+        render(&engine, &[], 0, 8);
+        let expected = 0.2 + 0.6 * 64.0 / 127.0;
+        assert!((seen.last_param(5).unwrap() - expected).abs() < 1e-5);
+
+        // Latch toggles on non-zero values and ignores zero.
+        send_midi(&engine, &[[0xB0, 20, 127]]);
+        render(&engine, &[], 0, 8);
+        assert_eq!(seen.last_param(3), Some(0.75));
+        send_midi(&engine, &[[0xB0, 20, 0]]);
+        render(&engine, &[], 0, 8);
+        assert_eq!(seen.last_param(3), Some(0.75));
+        send_midi(&engine, &[[0xB0, 20, 64]]);
+        render(&engine, &[], 0, 8);
+        assert_eq!(seen.last_param(3), Some(0.25));
+
+        // Mapping parameter -1 drives the bypass flag.
+        send_midi(&engine, &[[0xB5, 64, 127]]);
+        render(&engine, &[], 0, 8);
+        assert!(cell.bypass.load(Ordering::Relaxed));
+        send_midi(&engine, &[[0xB5, 64, 0]]);
+        render(&engine, &[], 0, 8);
+        assert!(cell.bypass.load(Ordering::Relaxed));
+        send_midi(&engine, &[[0xB5, 64, 1]]);
+        render(&engine, &[], 0, 8);
+        assert!(!cell.bypass.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn osc_floats_choose_their_index_and_osc_midi_reaches_the_node() {
+        let mut engine = Engine::new();
+        let seen = Arc::new(Seen::default());
+        let cell = probe_cell(2, 1.0, Vec::new(), &seen);
+        let mut node = nd(cell, StepKind::Proc, 0, 0);
+        node.has_osc_midi = true;
+        node.osc_midi = osc_hash("/midi");
+        node.midi_channel = 2;
+        let mut g = GraphDesc::default();
+        g.nodes = vec![node];
+        g.osc_maps = vec![OscMap { node: 2, param: 4, index: 1, address: "/gain".into() }];
+        engine.set_plan(Plan::build(&g, 16, 0, 0));
+        {
+            let mut tx = engine.osc_tx.lock().unwrap();
+            tx.push(OscEvent::float(osc_hash("/gain"), 1, 0.75)).unwrap();
+            tx.push(OscEvent::float(osc_hash("/gain"), 0, 0.1)).unwrap();
+            tx.push(OscEvent::float(osc_hash("/other"), 1, 0.1)).unwrap();
+            tx.push(OscEvent::midi(osc_hash("/midi"), [0x92, 62, 110])).unwrap();
+            tx.push(OscEvent::midi(osc_hash("/midi"), [0x91, 60, 100])).unwrap();
+        }
+        render(&engine, &[], 0, 8);
+        assert_eq!(seen.last_param(4), Some(0.75));
+        let notes: Vec<(u8, u8)> = seen.midi.lock().unwrap().iter().map(|e| (e.data[0], e.data[1])).collect();
+        assert_eq!(notes, vec![(0x91, 60)]);
+    }
+
+    #[test]
+    fn transport_callbacks_cpu_and_test_tone_follow_the_shared_state() {
+        let mut engine = Engine::new();
+        assert_eq!((engine.sample_rate(), engine.block(), engine.active_ins(), engine.active_outs()), (44100.0, 512, 2, 2));
+        assert_eq!(engine.cpu(), 0.0);
+        assert!(engine.mixed_delay().is_none());
+        assert!(!engine.device_lost());
+        assert!(engine.start().is_err());
+        assert!(!engine.running);
+        engine.shared.set_tempo(137.5);
+        assert_eq!(engine.shared.tempo(), 137.5);
+        engine.shared.playing.store(true, Ordering::Relaxed);
+        engine.shared.sample_pos.store(100, Ordering::Relaxed);
+        render(&engine, &[], 1, 16);
+        assert_eq!(engine.shared.sample_pos.load(Ordering::Relaxed), 116);
+        assert_eq!(engine.shared.callbacks.load(Ordering::Relaxed), 1);
+        assert!(engine.cpu().is_finite() && engine.cpu() >= 0.0);
+        engine.shared.rtz.store(true, Ordering::Relaxed);
+        render(&engine, &[], 1, 16);
+        assert_eq!(engine.shared.sample_pos.load(Ordering::Relaxed), 16);
+        assert!(!engine.shared.rtz.load(Ordering::Relaxed));
+
+        // A test tone fills the requested half-second countdown on every output, then stops.
+        engine.shared.playing.store(false, Ordering::Relaxed);
+        engine.play_test_tone();
+        let expected = (engine.sample_rate() * 0.5) as u32;
+        assert_eq!(engine.shared.tone_left.load(Ordering::Relaxed), expected.max(1));
+        let out = render(&engine, &[], 2, 32);
+        assert_eq!(engine.shared.tone_left.load(Ordering::Relaxed), expected - 32);
+        assert!(out[0].iter().any(|&v| v.abs() > 0.05));
+        assert_eq!(out[0], out[1]);
+        engine.shared.tone_left.store(4, Ordering::Relaxed);
+        let out = render(&engine, &[], 1, 16);
+        assert_eq!(engine.shared.tone_left.load(Ordering::Relaxed), 0);
+        assert!(out[0][..4].iter().any(|&v| v != 0.0));
+        assert!(out[0][4..].iter().all(|&v| v == 0.0));
+        assert!(out[0].iter().all(|v| v.abs() <= 0.2));
+    }
+
+    #[test]
+    fn a_new_plan_handed_over_while_running_replaces_the_old_one_on_the_next_callback() {
+        let make_plan = |gain: f32| {
+            let seen = Arc::new(Seen::default());
+            let cell = probe_cell(2, gain, Vec::new(), &seen);
+            let mut g = GraphDesc::default();
+            g.nodes = vec![
+                nd(NodeCell::new(0, None), StepKind::AudioIn, 0, 0),
+                nd(cell, StepKind::Proc, 1, 1),
+                nd(NodeCell::new(3, None), StepKind::AudioOut, 0, 0),
+            ];
+            g.conns = vec![(0, 0, 2, 0), (2, 0, 3, 0)];
+            (Plan::build(&g, 16, 1, 1), seen)
+        };
+        let mut engine = Engine::new();
+        engine.running = true;
+        let (p1, _) = make_plan(2.0);
+        let (p2, _) = make_plan(3.0);
+        engine.set_plan(p1);
+        engine.set_plan(p2);
+        // While running, plans wait in the lock-free queue until the audio callback takes them.
+        let out = render(&engine, &[vec![0.25; 8]], 1, 8);
+        assert!(out[0].iter().all(|&v| (v - 0.75).abs() < 1e-6));
+        engine.running = false;
+        engine.collect_garbage();
+        engine.stop();
+        assert!(!engine.running);
+        assert_eq!(engine.shared.cpu.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn midi_events_channels_transport_and_osc_hashes_follow_the_contract() {
+        assert!(MidiEvent::new(&[]).is_none());
+        assert!(MidiEvent::new(&[0x90, 60, 100, 1]).is_none());
+        assert!(MidiEvent::new(&[60, 100]).is_none());
+        let ev = MidiEvent::new(&[0x92, 60, 100]).unwrap();
+        assert_eq!((ev.len, ev.data, ev.status(), ev.channel()), (3, [0x92, 60, 100], 0x90, 3));
+        let two = MidiEvent::new(&[0x81, 61]).unwrap();
+        assert_eq!((two.len, two.data), (2, [0x81, 61, 0]));
+        let sys = MidiEvent::new(&[0xF8]).unwrap();
+        assert_eq!((sys.status(), sys.channel()), (0xF0, 0));
+        assert!(allows_channel(0, &sys));
+        assert!(!allows_channel(1, &sys));
+        let on = MidiEvent::new(&[0xB0, 7, 127]).unwrap();
+        assert!(allows_channel(0, &on) && allows_channel(1, &on));
+        assert!(!allows_channel(2, &on));
+        assert_eq!(MidiEvent::new(&[0xAF, 1, 2]).unwrap().channel(), 16);
+        let t = Transport { playing: true, tempo: 120.0, sample_pos: 48000, sample_rate: 48000.0, num: 4, den: 4 };
+        assert!((t.ppq() - 2.0).abs() < 1e-12);
+        let t = Transport { sample_pos: 24000, sample_rate: 44100.0, tempo: 90.0, ..t };
+        assert!((t.ppq() - (24000.0 / 44100.0 * 90.0 / 60.0)).abs() < 1e-12);
+        assert_eq!(osc_hash("abc"), 0xe71fa2190541574b);
+        assert_ne!(osc_hash("/gain"), osc_hash("/gain2"));
+        let f = OscEvent::float(7, 2, 0.5);
+        assert_eq!((f.hash, f.index, f.kind, f.value, f.midi), (7, 2, OSC_FLOAT, 0.5, [0; 3]));
+        let m = OscEvent::midi(9, [0x90, 60, 100]);
+        assert_eq!((m.hash, m.index, m.kind, m.value, m.midi), (9, 0, OSC_MIDI, 0.0, [0x90, 60, 100]));
+    }
+}

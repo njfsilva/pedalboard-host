@@ -357,3 +357,39 @@ impl App {
         line(88.0, &n.to_string(), bold(48.0));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_centre_by_juce_full_height_ascent() {
+        let r = Rect::from_min_max(pos2(0.0, 10.0), pos2(100.0, 34.0));
+        let b = baseline(r, 15.0);
+        let expected = 10.0 + (24.0 - 15.0) / 2.0 + 15.0 * 2059.0 / 2489.0;
+        assert!((b - expected).abs() < 1e-4);
+    }
+
+    #[test]
+    fn menus_hold_the_originals_commands_and_separators() {
+        assert_eq!(MENUS, ["File", "Edit", "Options", "Help"]);
+        assert_eq!(FILE.iter().filter(|r| r.0.is_empty()).count(), 2);
+        assert_eq!(FILE.iter().filter_map(|r| r.1).count(), 7);
+        assert_eq!(EDIT.iter().filter_map(|r| r.1).count(), 3);
+        assert_eq!(OPTIONS.iter().filter_map(|r| r.1).count(), 5);
+        assert_eq!(HELP.iter().filter_map(|r| r.1).count(), 3);
+        assert_eq!(
+            OPTIONS.iter().map(|r| r.0).collect::<Vec<_>>(),
+            vec!["Misc Settings", "Audio Settings", "Plugin List", "Colour Schemes", "Application Mappings"]
+        );
+        for (name, cmd) in FILE.iter().chain(EDIT).chain(OPTIONS).chain(HELP) {
+            assert_eq!(name.is_empty(), cmd.is_none(), "separators and commands must line up");
+        }
+        assert_eq!(FILE[0], ("New", Some(Cmd::New)));
+        assert_eq!(FILE.last().unwrap().0, "Exit");
+        assert_eq!(EDIT.last().unwrap().0, "User Preset Management");
+        assert_eq!(HELP.last().unwrap().0, "About");
+        assert_eq!(NOTICE_SECS, 5.0);
+        assert_eq!(NOTICE_SIZE, vec2(250.0, 150.0));
+    }
+}

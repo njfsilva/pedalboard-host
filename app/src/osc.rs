@@ -214,5 +214,132 @@ mod tests {
         assert_eq!(midi_bytes(&floats), Some([144, 60, 100]));
         let short = Message { address: "/n".into(), tags: "f".into(), args: vec![Arg::F(0.5)] };
         assert_eq!(midi_bytes(&short), None);
+        // A status byte below 0x80 is not a MIDI status.
+        let bad = Message { address: "/n".into(), tags: "iii".into(), args: vec![Arg::I(60), Arg::I(100), Arg::I(0)] };
+        assert_eq!(midi_bytes(&bad), None);
+    }
+
+    #[test]
+    fn argument_values_cover_numbers_booleans_and_nothing_else() {
+        assert_eq!(Arg::F(1.5).value(), Some(1.5));
+        assert_eq!(Arg::I(-2).value(), Some(-2.0));
+        assert_eq!(Arg::D(0.25).value(), Some(0.25));
+        assert_eq!(Arg::H(3).value(), Some(3.0));
+        assert_eq!(Arg::True.value(), Some(1.0));
+        assert_eq!(Arg::Impulse.value(), Some(1.0));
+        assert_eq!(Arg::False.value(), Some(0.0));
+        assert_eq!(Arg::S("1".into()).value(), None);
+        assert_eq!(Arg::B(vec![1]).value(), None);
+        assert_eq!(Arg::Nil.value(), None);
+        assert_eq!(Arg::Midi([0, 0x90, 60, 100]).value(), None);
+    }
+
+    fn osc_str(s: &str) -> Vec<u8> {
+        let mut v = s.as_bytes().to_vec();
+        v.push(0);
+        while v.len() % 4 != 0 {
+            v.push(0);
+        }
+        v
+    }
+
+    fn osc_msg(addr: &str, tags: &str, args: &[u8]) -> Vec<u8> {
+        let mut v = osc_str(addr);
+        if !tags.is_empty() {
+            v.extend_from_slice(&osc_str(&format!(",{tags}")));
+        }
+        v.extend_from_slice(args);
+        v
+    }
+
+    fn bundle(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut v = osc_str("#bundle");
+        v.extend_from_slice(&[0u8; 8]);
+        for it in items {
+            v.extend_from_slice(&(it.len() as i32).to_be_bytes());
+            v.extend_from_slice(it);
+        }
+        v
+    }
+
+    #[test]
+    fn packets_decode_every_argument_type_and_default_tags() {
+        let mut args = Vec::new();
+        args.extend_from_slice(&42i32.to_be_bytes());
+        args.extend_from_slice(&1.5f32.to_be_bytes());
+        args.extend_from_slice(&osc_str("hi"));
+        args.extend_from_slice(&3i32.to_be_bytes());
+        args.extend_from_slice(&[1, 2, 3, 0]);
+        args.extend_from_slice(&2.25f64.to_be_bytes());
+        args.extend_from_slice(&(-5i64).to_be_bytes());
+        args.extend_from_slice(&[0, 0x90, 60, 100]);
+        let pkt = osc_msg("/mix", "ifsbTFNIdhm", &args);
+        let mut out = Vec::new();
+        parse_packet(&pkt, &mut out, 0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].address, "/mix");
+        assert_eq!(out[0].tags, "ifsbTFNIdhm");
+        assert_eq!(
+            out[0].args,
+            vec![
+                Arg::I(42),
+                Arg::F(1.5),
+                Arg::S("hi".into()),
+                Arg::B(vec![1, 2, 3]),
+                Arg::True,
+                Arg::False,
+                Arg::Nil,
+                Arg::Impulse,
+                Arg::D(2.25),
+                Arg::H(-5),
+                Arg::Midi([0, 0x90, 60, 100]),
+            ]
+        );
+
+        // Char and RGBA colour integers, 64-bit time tags and array brackets.
+        let mut more = Vec::new();
+        more.extend_from_slice(&0x41i32.to_be_bytes());
+        more.extend_from_slice(&7i64.to_be_bytes());
+        let pkt = osc_msg("/more", "[ct]", &more);
+        let mut out = Vec::new();
+        parse_packet(&pkt, &mut out, 0);
+        assert_eq!(out[0].tags, "[ct]");
+        assert_eq!(out[0].args, vec![Arg::I(0x41), Arg::H(7)]);
+
+        // A message without a type tag string has no arguments.
+        let mut out = Vec::new();
+        parse_packet(&osc_msg("/ping", "", &[]), &mut out, 0);
+        assert_eq!((out[0].address.as_str(), out[0].tags.as_str(), out[0].args.len()), ("/ping", "", 0));
+    }
+
+    #[test]
+    fn bundles_recurse_and_bad_packets_are_skipped() {
+        let m1 = osc_msg("/a", "i", &1i32.to_be_bytes());
+        let m2 = osc_msg("/b", "f", &0.5f32.to_be_bytes());
+        let inner = bundle(&[m1, m2]);
+        let outer = bundle(&[inner, osc_msg("/c", "T", &[])]);
+        let mut out = Vec::new();
+        parse_packet(&outer, &mut out, 0);
+        let addresses: Vec<&str> = out.iter().map(|m| m.address.as_str()).collect();
+        assert_eq!(addresses, ["/a", "/b", "/c"]);
+
+        // Non-addresses, truncated arguments and empty packets produce nothing.
+        let mut out = Vec::new();
+        parse_packet(&osc_msg("ping", "", &[]), &mut out, 0);
+        parse_packet(&osc_msg("/x", "i", &[1, 2]), &mut out, 0);
+        parse_packet(&osc_msg("/x", "s", b"abc"), &mut out, 0);
+        parse_packet(&[], &mut out, 0);
+        let bad_bundle = [osc_str("#bundle"), vec![0u8; 8], (-1i32).to_be_bytes().to_vec()].concat();
+        parse_packet(&bad_bundle, &mut out, 0);
+        assert!(out.is_empty());
+
+        // Bundles nested more than 8 deep are ignored.
+        let mut deep = osc_msg("/deep", "", &[]);
+        for _ in 0..10 {
+            deep = bundle(&[deep]);
+        }
+        let mut out = Vec::new();
+        parse_packet(&deep, &mut out, 0);
+        assert!(out.is_empty());
     }
 }

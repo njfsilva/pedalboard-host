@@ -12,6 +12,16 @@ use std::sync::{Arc, Mutex};
 pub const NONE: &str = "<none>";
 const CLIENT: &str = "Pedalboard Host";
 
+fn port_enabled(enabled: &[String], name: &str) -> bool {
+    enabled.is_empty() || enabled.contains(&name.to_string())
+}
+
+/// Real-time clock and active-sensing bytes are ignored by the event log and mappings (the
+/// midir callback ignores them too); 0xF8 and above are clock/system real-time.
+fn loggable(bytes: &[u8]) -> bool {
+    bytes.first().is_some_and(|b| *b < 0xF8)
+}
+
 #[derive(Default)]
 pub struct Inputs {
     conns: Vec<MidiInputConnection<()>>,
@@ -25,7 +35,7 @@ impl Inputs {
     pub fn open(enabled: &[String], to_audio: Arc<Mutex<rtrb::Producer<MidiEvent>>>, to_ui: Sender<Incoming>, ctx: egui::Context) -> (Inputs, Vec<String>) {
         let (mut conns, mut errors) = (Vec::new(), Vec::new());
         for name in port_names() {
-            if !(enabled.is_empty() || enabled.contains(&name)) {
+            if !port_enabled(enabled, &name) {
                 continue;
             }
             let mut mi = match MidiInput::new(CLIENT) {
@@ -44,7 +54,7 @@ impl Inputs {
                         let _ = p.push(ev);
                     }
                 }
-                if bytes.first().is_some_and(|b| *b < 0xF8) {
+                if loggable(bytes) {
                     let _ = u.send(Incoming::Midi(bytes.to_vec(), std::time::Instant::now()));
                     c.request_repaint();
                     crate::tray::wake();
@@ -62,4 +72,29 @@ impl Inputs {
 pub fn port_names() -> Vec<String> {
     let Ok(mi) = MidiInput::new(CLIENT) else { return Vec::new() };
     mi.ports().iter().filter_map(|p| mi.port_name(p).ok()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_port_list_means_all_and_a_list_limits_to_its_names() {
+        assert!(port_enabled(&[], "MOTU M Series"));
+        assert!(port_enabled(&["MOTU M Series".to_string()], "MOTU M Series"));
+        assert!(!port_enabled(&["Other".to_string()], "MOTU M Series"));
+        // The off sentinel is just an ordinary non-matching name, never a wildcard.
+        assert_eq!(NONE, "<none>");
+        assert!(!port_enabled(&[NONE.to_string()], "MOTU M Series"));
+    }
+
+    #[test]
+    fn real_time_bytes_stay_out_of_the_event_log() {
+        assert!(loggable(&[0x90, 60, 100]));
+        assert!(loggable(&[0xF7]));
+        assert!(!loggable(&[0xF8]));
+        assert!(!loggable(&[0xFE]));
+        assert!(!loggable(&[0xFF]));
+        assert!(!loggable(&[]));
+    }
 }

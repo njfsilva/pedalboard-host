@@ -335,3 +335,41 @@ fn sb_arrow(p: &egui::Painter, c: Pos2, vertical: bool, back: bool) {
     };
     p.add(Shape::line(pts, Stroke::new(2.0f32, rgb(0x73726C))));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colour_helpers_mix_premultiplied_channels() {
+        let a = Color32::from_rgba_premultiplied(0, 10, 100, 200);
+        let b = Color32::from_rgba_premultiplied(100, 20, 200, 100);
+        assert_eq!(lerp(a, b, 0.0), a);
+        assert_eq!(lerp(a, b, 1.0), b);
+        assert_eq!(lerp(a, b, 0.5), Color32::from_rgba_premultiplied(50, 15, 150, 150));
+        assert_eq!(rgb(0x123456), Color32::from_rgb(0x12, 0x34, 0x56));
+        assert_eq!(rgb(0xFF00FF).to_array(), [255, 0, 255, 255]);
+        assert_eq!(rgb(0).to_array(), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn rounded_rect_outline_stays_within_its_bounds() {
+        let r = Rect::from_min_max(pos2(10.0, 20.0), pos2(110.0, 60.0));
+        let pts = rrect_points(r, 12.0);
+        assert_eq!(pts.len(), 36);
+        for p in &pts {
+            assert!(p.x >= r.left() - 1e-3 && p.x <= r.right() + 1e-3, "{p:?}");
+            assert!(p.y >= r.top() - 1e-3 && p.y <= r.bottom() + 1e-3, "{p:?}");
+        }
+        // A radius bigger than half the shorter side is clamped to fit.
+        let tiny = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(4.0, 10.0));
+        let pts = rrect_points(tiny, 50.0);
+        for p in &pts {
+            assert!(p.x >= -1e-3 && p.x <= 4.001, "{p:?}");
+            assert!(p.y >= -1e-3 && p.y <= 10.001, "{p:?}");
+        }
+        let bar = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(8.0, 20.0));
+        assert_eq!(track_len(bar, true), 20.0);
+        assert_eq!(track_len(bar, false), 8.0);
+    }
+}

@@ -377,3 +377,48 @@ impl CpalDevice {
         self.failed.swap(false, Ordering::Relaxed)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_choice_keeps_valid_indices_and_falls_back_to_the_first_pair() {
+        assert!(pick_channels(&[], 8).is_empty());
+        assert_eq!(pick_channels(&[0, 3], 4), vec![0, 3]);
+        // Out-of-range choices fall back to the first two channels there are.
+        assert_eq!(pick_channels(&[5, 9], 4), vec![0, 1]);
+        assert_eq!(pick_channels(&[1], 1), vec![0]);
+        assert!(pick_channels(&[1], 0).is_empty());
+        // Nothing selected stays nothing selected even when channels exist.
+        assert_eq!(pick_channels(&[0, 1], 8), vec![0, 1]);
+    }
+
+    #[test]
+    fn rates_within_half_a_hertz_count_as_the_same_clock() {
+        assert!(same_rate(44100.0, 44100.0));
+        assert!(same_rate(44100.0, 44100.4));
+        assert!(same_rate(44100.4, 44100.0));
+        assert!(!same_rate(44100.0, 44100.5));
+        assert!(!same_rate(44100.0, 48000.0));
+    }
+
+    #[test]
+    fn input_capture_copies_whole_interleaved_frames_and_respects_free_space() {
+        let (mut p, mut c) = rtrb::RingBuffer::<f32>::new(8);
+        let input = [0.1f32, 0.2, 0.3, 0.4];
+        push_input(&mut p, &input, 2);
+        assert_eq!(p.slots(), 4);
+        let chunk = c.read_chunk(4).unwrap();
+        let (a, b) = chunk.as_slices();
+        let got: Vec<f32> = a.iter().chain(b).copied().collect();
+        assert_eq!(got, input.to_vec());
+        chunk.commit_all();
+
+        // Only whole frames are written: with 7 free slots and a 3-channel stream, 6 samples go in.
+        let (mut p2, _c2) = rtrb::RingBuffer::<f32>::new(8);
+        p2.push(0.0).unwrap();
+        push_input(&mut p2, &[1.0; 12], 3);
+        assert_eq!(p2.slots(), 1);
+    }
+}

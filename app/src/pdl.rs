@@ -26,7 +26,7 @@ impl El {
 
     pub fn set(&mut self, k: &str, v: impl ToString) {
         let v = v.to_string();
-        match self.attrs.iter_mut().find(|(n, _)| n == k) {
+        match self.attrs.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(k)) {
             Some(a) => a.1 = v,
             None => self.attrs.push((k.to_string(), v)),
         }
@@ -220,4 +220,112 @@ pub fn xml_from_binary(data: &[u8]) -> Option<El> {
     let len = (u32::from_le_bytes(data[4..8].try_into().ok()?) as usize).min(data.len() - 8);
     let text = String::from_utf8_lossy(&data[8..8 + len]);
     El::parse(text.trim_end_matches('\0')).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elements_read_attributes_case_insensitively_with_defaults() {
+        let mut e = El::new("Root").attr("Name", "a").attr("value", "12.5");
+        assert_eq!(e.get("name"), Some("a"));
+        assert_eq!(e.get("NAME"), Some("a"));
+        e.set("NAME", "b");
+        assert_eq!(e.get("name"), Some("b"));
+        assert_eq!(e.attrs.iter().filter(|(k, _)| k.eq_ignore_ascii_case("name")).count(), 1);
+        assert_eq!(e.get_f("value", 99.0), 12.5);
+        assert_eq!(e.get_f("missing", 7.5), 7.5);
+        assert_eq!(e.get_f("value", 0.0), 12.5);
+        assert_eq!(e.get_i("value", 0), 12);
+        assert_eq!(e.get_i("missing", -3), -3);
+        assert_eq!(El::new("x").attr("v", "bad").get_i("v", 4), 4);
+        let b = El::new("B").attr("t", "true").attr("t2", "TRUE").attr("o", "1").attr("f", "false").attr("z", "0");
+        assert!(b.get_b("t", false) && b.get_b("t2", false) && b.get_b("o", false));
+        assert!(!b.get_b("f", true) && !b.get_b("z", true));
+        assert!(b.get_b("missing", true) && !b.get_b("missing", false));
+    }
+
+    #[test]
+    fn xml_round_trips_text_attributes_and_escapes() {
+        let text = r#"<?xml version="1.0"?><Patch name="a &amp; b &lt;c&gt;" quote="&quot;'"><Child id="1"> hello &amp; bye </Child><Child id="2"/><Empty/></Patch>"#;
+        let e = El::parse(text).unwrap();
+        assert_eq!(e.name, "Patch");
+        assert_eq!(e.get("name"), Some("a & b <c>"));
+        assert_eq!(e.get("quote"), Some("\"'"));
+        let kids: Vec<_> = e.named("Child").collect();
+        assert_eq!(kids.len(), 2);
+        assert_eq!(kids[0].text, " hello & bye ");
+        assert_eq!(kids[1].get("id"), Some("2"));
+        assert!(e.child("Empty").is_some());
+        assert!(e.child("Missing").is_none());
+        let mut found = Vec::new();
+        e.find_all("Child", &mut found);
+        assert_eq!(found.len(), 2);
+        let doc = e.to_document();
+        assert!(doc.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+        let back = El::parse(&doc).unwrap();
+        assert_eq!(back.get("name"), Some("a & b <c>"));
+        assert_eq!(back.child("Child").unwrap().text.trim(), "hello & bye");
+        let single = e.to_single_line();
+        assert!(!single.contains('\n'));
+        assert!(single.contains("name=\"a &amp; b &lt;c&gt;\""));
+        assert!(single.contains("quote=\"&quot;&apos;\""));
+        assert!(single.ends_with("</Patch>"));
+        assert_eq!(El::new("X").to_single_line(), "<X/>");
+        assert_eq!(El::new("X").attr("v", "...").to_single_line(), "<X v=\"...\"/>");
+        let mut ctrl = El::new("T");
+        ctrl.text = "a\u{1}b".into();
+        assert_eq!(ctrl.to_single_line(), "<T>a&#1;b</T>");
+        assert!(El::parse("<unclosed").is_err());
+    }
+
+    #[test]
+    fn juce_base64_round_trips_and_rejects_bad_headers() {
+        assert_eq!(b64_encode(&[]), "0.");
+        for data in [&b"a"[..], b"ab", b"abc", b"hello world", &[0u8, 255, 128, 1, 2, 3]] {
+            let enc = b64_encode(data);
+            assert!(enc.starts_with(&format!("{}.", data.len())));
+            assert_eq!(b64_decode(&enc), Some(data.to_vec()));
+        }
+        assert_eq!(b64_decode("0."), Some(Vec::new()));
+        // The body ignores characters outside the alphabet and pads to the stated size.
+        assert_eq!(b64_decode("2.\n\n"), Some(vec![0, 0]));
+        assert_eq!(b64_decode("1.!!!!"), Some(vec![0]));
+        // A shorter size truncates and a longer one pads the decoded bytes.
+        let enc = b64_encode(&[9, 8, 7, 6]);
+        let body = &enc[2..];
+        assert_eq!(b64_decode(&format!("2.{body}")), Some(vec![9, 8]));
+        assert_eq!(b64_decode(&format!("6.{body}")), Some(vec![9, 8, 7, 6, 0, 0]));
+        assert_eq!(b64_decode("no dot"), None);
+        assert_eq!(b64_decode("x.abc"), None);
+        assert_eq!(b64_decode(""), None);
+    }
+
+    #[test]
+    fn binary_xml_round_trips_and_rejects_garbage() {
+        let e = El::new("Patch").attr("name", "x").with_child(El::new("A").attr("v", "1"));
+        let bin = xml_to_binary(&e);
+        assert_eq!(&bin[0..4], &XML_MAGIC.to_le_bytes());
+        assert_eq!(u32::from_le_bytes(bin[4..8].try_into().unwrap()) as usize, bin.len() - 9);
+        assert_eq!(bin.last(), Some(&0));
+        let back = xml_from_binary(&bin).unwrap();
+        assert_eq!(back.to_single_line(), e.to_single_line());
+        assert!(xml_from_binary(&[]).is_none());
+        assert!(xml_from_binary(&bin[..7]).is_none());
+        let mut bad_magic = bin.clone();
+        bad_magic[0] ^= 1;
+        assert!(xml_from_binary(&bad_magic).is_none());
+        // A length beyond the data is clamped to what is there.
+        let mut big = bin.clone();
+        big[4..8].copy_from_slice(&999u32.to_le_bytes());
+        assert_eq!(xml_from_binary(&big).unwrap().name, "Patch");
+        // Well-framed but malformed XML.
+        let mut invalid = Vec::new();
+        invalid.extend_from_slice(&XML_MAGIC.to_le_bytes());
+        invalid.extend_from_slice(&3u32.to_le_bytes());
+        invalid.extend_from_slice(b"<x>");
+        invalid.push(0);
+        assert!(xml_from_binary(&invalid).is_none());
+    }
 }
