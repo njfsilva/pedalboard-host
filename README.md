@@ -111,7 +111,7 @@ See [`app/MECHANICS.md`](app/MECHANICS.md) for the full list.
 
 ## Status
 
-🚧 **Work in progress.** While not done yet, the main workflows for the application work well, the project builds, starts and draws the main window. Its behaviour has not yet been measured against the original, and a few values in the mechanics sheet are estimates.
+🚧 **Beyond feature parity.** The program now has feature parity with the original and has progressed beyond it (see differences from original). While not complete yet, the main workflows for the application work well, the project builds, starts and draws the main window. Its behaviour has matched against the original, however a few values in the mechanics sheet are estimates, so expect small behavior differences (and report them!).
 
 ## License
 
