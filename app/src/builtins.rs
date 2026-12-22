@@ -814,8 +814,8 @@ fn apply_param(kind: Kind, s: &Shared, i: i32, v: f32) {
         }
         (Kind::Looper, 5) => s.stop_bar.store(on, Relaxed),
         (Kind::Looper, 6) => s.auto_play.store(on, Relaxed),
-        (Kind::Looper, 9) => setf(&s.level, v.clamp(0.0, 1.0) * 2.0),
-        (Kind::Looper, 10) => setf(&s.level2, v.clamp(0.0, 1.0) * 2.0),
+        (Kind::Looper, 9) => setf(&s.level, v * 2.0),
+        (Kind::Looper, 10) => setf(&s.level2, v * 2.0),
         _ => {}
     }
 }
@@ -1035,7 +1035,8 @@ impl Processor for MetronomeProc {
         let sr = self.sr;
         let num = s.num.load(Relaxed).max(1);
         let den = s.den.load(Relaxed).max(1);
-        let beat_len = (4.0 / den as f64) * 60.0 / t.tempo.max(1.0) * sr;
+        let bpm = if t.tempo > 0.0 { t.tempo } else { 120.0 };
+        let beat_len = (4.0 / den as f64) * 60.0 / bpm * sr;
         let sync = s.sync.load(Relaxed);
         let playing = if sync { t.playing } else { s.on.load(Relaxed) };
         if !playing {
@@ -1205,10 +1206,22 @@ impl Processor for LooperProc {
         let n = a.frames;
         let cap = self.buf[0].len();
         while let Ok((_, clip)) = self.load_rx.pop() {
-            if let Some(c) = &clip {
-                self.len = c.frames.min(cap.max(c.frames));
-                self.pos = 0;
-                s.len.store(self.len as u64, Relaxed);
+            match &clip {
+                Some(c) => {
+                    // Show the reopened loop's waveform straight from the loaded overview.
+                    let n = c.overview.len().min(s.wave.len());
+                    for (slot, bin) in s.wave.iter().take(n).zip(c.overview.iter()) {
+                        for (a, v) in slot.iter().zip(bin.iter()) {
+                            a.store(v.to_bits(), Relaxed);
+                        }
+                    }
+                    s.wave_n.store(n, Release);
+                    s.wave_block.store(overview_block(c.frames), Relaxed);
+                    self.len = c.frames;
+                    self.pos = 0;
+                    s.len.store(self.len as u64, Relaxed);
+                }
+                None => s.wave_n.store(0, Release),
             }
             self.loaded = clip;
         }
@@ -1235,6 +1248,8 @@ impl Processor for LooperProc {
             self.wn = 0;
             self.wfill = 0;
             self.wacc = EMPTY_BIN;
+            self.wblock = cap.div_ceil(WAVE_BINS).max(1);
+            s.wave_block.store(self.wblock, Relaxed);
             s.wave_n.store(0, Release);
             if s.auto_play.load(Relaxed) {
                 self.ramp_pending = true;
@@ -1411,6 +1426,17 @@ mod tests {
         assert_eq!(b.sh.len.load(Relaxed), 4 * 512);
         assert!(!b.sh.record.load(Relaxed));
         assert!(b.sh.on.load(Relaxed));
+    }
+
+    #[test]
+    fn looper_levels_scale_by_two_without_clamping() {
+        let (b, mut p) = create(Kind::Looper);
+        p.set_parameter(9, 0.75);
+        assert!((b.param_value(9) - 0.75).abs() < 1e-6);
+        p.set_parameter(9, 1.5);
+        assert!((b.param_value(9) - 1.5).abs() < 1e-6);
+        p.set_parameter(10, 0.25);
+        assert!((b.param_value(10) - 0.25).abs() < 1e-6);
     }
 
     #[test]

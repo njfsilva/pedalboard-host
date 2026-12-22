@@ -1198,7 +1198,10 @@ impl App {
                 self.dlg.import = Some(ImportPick { file_name, patches, sel: 0, dd: Default::default() });
                 ctx.request_repaint();
             }
-            Err(e) => self.message("File error", &format!("Could not import a patch from {}: {e}", path.display())),
+            Err(e) => {
+                let owner = self.organiser_vid();
+                self.message_in(owner, "File error", &format!("Could not import a patch from {}: {e}", path.display()));
+            }
         }
     }
 
@@ -1220,11 +1223,13 @@ impl App {
         }
         // Writing one patch over the open file would lose its other patches.
         if self.file.as_deref().is_some_and(|f| same_file(f, &path)) {
-            self.message("File error", &format!("{} is the open patch file. Export the patch to another file.", path.display()));
+            let owner = self.organiser_vid();
+            self.message_in(owner, "File error", &format!("{} is the open patch file. Export the patch to another file.", path.display()));
             return;
         }
         if let Err(e) = std::fs::write(&path, doc) {
-            self.message("File error", &format!("Could not save {}: {e}", path.display()));
+            let owner = self.organiser_vid();
+            self.message_in(owner, "File error", &format!("Could not save {}: {e}", path.display()));
         }
     }
 
@@ -1366,7 +1371,10 @@ impl App {
                         }
                         m.sel = None;
                     }
-                    Err(_) => self.message(DELETE_ERROR_TITLE, DELETE_ERROR),
+                    Err(_) => {
+                        let owner = presets_vid(m);
+                        self.message_in(owner, DELETE_ERROR_TITLE, DELETE_ERROR);
+                    }
                 }
                 m.refresh();
                 self.presets_changed();
@@ -1387,9 +1395,11 @@ impl App {
                 // lands on is never written over.
                 if !same_file(&src, &dest) {
                     if added && dest.exists() {
-                        self.message(presets::ERROR_TITLE, &format!("{} already exists.", dest.display()));
+                        let owner = presets_vid(m);
+                        self.message_in(owner, presets::ERROR_TITLE, &format!("{} already exists.", dest.display()));
                     } else if let Err(e) = std::fs::copy(&src, &dest) {
-                        self.message(presets::ERROR_TITLE, &format!("Could not export the preset \"{n}\": {e}"));
+                        let owner = presets_vid(m);
+                        self.message_in(owner, presets::ERROR_TITLE, &format!("Could not export the preset \"{n}\": {e}"));
                     }
                 }
                 m.refresh();
@@ -1480,7 +1490,8 @@ impl App {
             _ => Ok(()),
         };
         if let Err(e) = done {
-            self.message(presets::ERROR_TITLE, &e);
+            let owner = presets_vid(m);
+            self.message_in(owner, presets::ERROR_TITLE, &e);
         }
         m.refresh();
         self.presets_changed();
@@ -1492,7 +1503,8 @@ impl App {
         let Some(file) = presets::choose_fxp(IMPORT_PRESET_TITLE, subwin::hwnd_of(presets_vid(m)), None) else { return };
         let dir = presets::root().join(&f);
         if std::fs::create_dir_all(&dir).is_err() {
-            self.message(IMPORT_ERROR_TITLE, IMPORT_ERROR);
+            let owner = presets_vid(m);
+            self.message_in(owner, IMPORT_ERROR_TITLE, IMPORT_ERROR);
             return;
         }
         match import_preset(&dir, &file) {
@@ -1500,7 +1512,10 @@ impl App {
                 m.closed.remove(&f);
                 m.sel = Some((f, n));
             }
-            Err(e) => self.message(presets::ERROR_TITLE, &e),
+            Err(e) => {
+                let owner = presets_vid(m);
+                self.message_in(owner, presets::ERROR_TITLE, &e);
+            }
         }
         m.refresh();
         self.presets_changed();

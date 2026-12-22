@@ -120,14 +120,14 @@ Colour-scheme files:
   4. A title strip, 16 px plus a 5 px square-cornered skirt, in Plugin Border.
 - **Box size (0x140073d10):**
   - Height = max(inputs, outputs) × 13 + 34 for the Audio, MIDI and OSC boxes, and + 60 for processors. The 13 is only used for the height; pins themselves step 12.
-  - Width = max(title + 12, widest input name + widest output name + 30).
+  - Width = max(title + 32, widest input name + widest output name + 30) for processors: 0x140073d10 reads title + 20 (0x140284690 at 0x140074d56) then adds 12 (0x140435dac) when the title wins. The four I/O boxes use title + 4 (0x14042f204) + 12 = title + 16.
   - Built-ins (0x140074d56..0x140074d91, the processor branch skips the pin loops): t = title width + 20 (0x140284690); width = trunc(t + 20) when t > control width + 24 (0x14043d468), otherwise control width + 24; height = control height + 52 (0x34). So a long title makes the box title + 40 wide.
   - The control sits inside its box at x = trunc(W / 2) − trunc(control width / 2), y = 24 (0x140072569..0x1400725bb: getSize through vtable offset 0x138, then setBounds 0x1401abc10, setVisible and addChildComponent 0x1401ac730).
 - **Pins (create 0x140074e40, constructor 0x140075510, paint 0x140075630):**
   - Each pin is a 10 × 12 child of its box at x = -5 for inputs or W - 5 for outputs, and y = 25 + 12 × i (25 = 0x19, step 0xC). The MIDI/parameter pin takes the slot after the audio pins. So pin centres sit exactly on the box's left and right edges.
   - Painting: a black ellipse outline at (1, 1, W - 2, H - 2) = (1, 1, 8, 10), 1 px wide (the 2.0 at 0x14042efc0), then the same ellipse filled with the Audio or Parameter Connection colour. The box clips its children, so a pin shows as a half-ellipse 4 px deep facing into the box, with a thin black rim.
   - Pin labels also step 12 px (measured from the original's picture).
-  - Pin names (box layout 0x140073d10): the `IgnorePinNames` project property is read on every layout pass. When it is off (the default), each input calls the processor's `getInputChannelName` (virtual slot 0x30) and each output its `getOutputChannelName` (slot 0x38); an empty answer falls back to "Input N" / "Output N". When it is on, the names are always "Input N" / "Output N". The MIDI/parameter pin is "param". The rebuild implements this: VST2 reads `VstPinProperties::label` through `effGetInputProperties`/`effGetOutputProperties` (21/22, used when the dispatcher returns 1); VST3 has no per-channel pin names, so the rebuild uses the audio bus name, adding the channel number when a bus has several channels.
+  - Pin names (box layout 0x140073d10): the `IgnorePinNames` project property is read on every layout pass. When it is off (the default), each input calls the processor's `getInputChannelName` (virtual slot 0x30) and each output its `getOutputChannelName` (slot 0x38); an empty answer falls back to "Input N" / "Output N". When it is on, the names are always "Input N" / "Output N". The MIDI/parameter pin is "param". The rebuild implements this: VST2 reads `VstPinProperties::label` through `effGetInputProperties`/`effGetOutputProperties` (33/34, used when the dispatcher returns 1); VST3 has no per-channel pin names, so the rebuild uses the audio bus name, adding the channel number when a bus has several channels.
   - "Ignore plugin pin names" in Misc Settings (checkbox at 400, 400) writes the original's `IgnorePinNames` key; the rebuild's setting defaults to false like the original (0x140083c0b, 0x140085c46).
 - **Cables (paint 0x1400767e0, shape 0x140076c90, hit test 0x140076a10, endpoints 0x140076a70):**
   - Holding Shift at the start of an audio cable drag connects successive channel pairs from the chosen pins until either box runs out of audio channels. Existing cables are kept. The gesture follows the supplied original's `PluginPinComponent::mouseDown`, `PluginField::releaseConnection` and `PluginField::connectAll`.
@@ -383,7 +383,7 @@ Bounds are (x, y, width, height) in the control's own space, which is w × h.
   - The bar is 0xFFBBBBFF from JUCE's colour table (0x140424680), drawn as (194, 194, 255) idle and (154, 154, 203) under the mouse or while dragging.
 - Differences in the rebuild:
   - Built-in and generic editors open as separate desktop windows owned by the main window. In `--screenshot` mode they are drawn inside it. Opening a patch reopens editors that were open, and a plugin window is put back at uiLastX/uiLastY. A built-in processor's saved editorX/Y/W/H values are kept and written back, but are not used to place its window.
-  - VST2 plugins that give an empty parameter name show "Parameter N" instead of "Unnamed".
+  - VST2 plugins that give an empty parameter name show "Unnamed", as the original's generic editor does; the mappings list labels them "Parameter N".
   - The original's editors poll their processor on timers (60 ms for built-in editors, 100 ms for generic editor rows). The rebuild redraws the whole window every 33 ms while audio runs, so values show at least as quickly.
 
 ## Mappings
@@ -595,6 +595,7 @@ Bounds are (x, y, width, height) in the control's own space, which is w × h.
   - With no programs, the original ticks the first preset without loading it when the window opens, so picking it then does nothing. The rebuild ticks nothing (a quirk, not copied).
   - Presets earlier versions of the rebuild kept in their own folder move into the shared folder as .fxp files when the app starts (never in screenshot mode) (**rebuild's own**).
   - The bar follows a program chosen anywhere else (a mapping, MIDI, the box's Programs menu or the plugin's own window), so such a program counts as the item picked before when a preset goes over it.
+  - The rebuild remembers a picked user preset on the box and in the patch's FILTER `userPreset` attribute, so opening the editor again ticks that preset while its file is still in the list; if the file has gone it falls back to the current program (**rebuild's own**).
   - The built-in processors' windows get the bar too, saving their settings as JUCE binary XML (**rebuild's own**).
 
 ### User Preset Management (constructor 0x14008a320, resized 0x14008b360, paint 0x14008b2e0, buttonClicked 0x14008b450)

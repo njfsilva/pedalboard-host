@@ -387,8 +387,17 @@ impl Bar {
         self.items.extend(list(dir));
         self.seen = t.program();
         if let Some(name) = t.user_preset_name() {
-            self.current = self.items[self.programs..].iter().position(|p| p == name).map_or(0, |i| self.programs + i + 1);
-            self.text = name.to_owned();
+            if let Some(i) = self.items[self.programs..].iter().position(|p| p == name) {
+                self.current = self.programs + i + 1;
+                self.text = name.to_owned();
+            } else if np > 0 {
+                let k = t.program().clamp(0, np - 1) as usize;
+                self.current = k + 1;
+                self.text = self.items[k].clone();
+            } else {
+                self.current = 0;
+                self.text.clear();
+            }
         } else if np > 0 {
             let k = t.program().clamp(0, np - 1) as usize;
             self.current = k + 1;
@@ -759,7 +768,10 @@ impl App {
             BarEvent::Pick(k) => slot.bar.pick(n, k, &dir, &mut slot.cache),
             BarEvent::Typed(s) => Ok(slot.bar.typed(n, &s)),
             BarEvent::Import => match &file {
-                Some(f) => slot.bar.import(n, f).map(|_| true),
+                Some(f) => {
+                    let _ = std::fs::create_dir_all(&dir);
+                    slot.bar.import(n, f).map(|_| true)
+                }
                 None => Ok(false),
             },
             BarEvent::Save => slot.bar.save(n, &dir).map(|_| false),

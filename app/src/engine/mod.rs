@@ -635,7 +635,7 @@ impl AudioRuntime {
         let playing = sh.playing.load(Ordering::Relaxed);
         let mut t = Transport {
             playing,
-            tempo: sh.tempo().clamp(1.0, 999.0),
+            tempo: if sh.tempo() > 0.0 { sh.tempo().clamp(1.0, 999.0) } else { 120.0 },
             sample_pos: sh.sample_pos.load(Ordering::Relaxed),
             sample_rate: self.sample_rate,
             num: 4,

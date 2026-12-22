@@ -343,7 +343,12 @@ impl App {
     }
 
     pub fn message(&mut self, title: &str, text: &str) {
-        self.dlg.messages.push((title.to_string(), text.to_string()));
+        self.dlg.messages.push((title.to_string(), text.to_string(), None));
+    }
+
+    /// A message raised by a dialog of its own: centred on and owned by that window.
+    pub fn message_in(&mut self, owner: ViewportId, title: &str, text: &str) {
+        self.dlg.messages.push((title.to_string(), text.to_string(), Some(owner)));
     }
 
     pub fn log(&mut self, s: String) {

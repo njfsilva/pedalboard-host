@@ -304,7 +304,7 @@ impl App {
                 "Plug-in delay on the longest audio path to the output."
             });
         label(ui, at(cpu_left, h - 33.0, 78.0, 24.0), "CPU Usage:");
-        let mr = at(cpu_left + 82.0, h - 33.0, w - cpu_left - 88.0, 24.0);
+        let mr = at(cpu_left + 80.0, h - 33.0, w - cpu_left - 80.0, 24.0);
         let load = self.engine.cpu().clamp(0.0, 1.0);
         if load > 0.0 {
             let inner = mr.shrink(2.0);
@@ -335,7 +335,7 @@ impl App {
         let screen = ctx.screen_rect();
         let x = (tip.x - outer.x / 2.0).clamp(screen.left(), (screen.right() - outer.x).max(screen.left()));
         let content = Rect::from_min_size(pos2(x, tip.y + 4.0 - outer.y) + Vec2::splat(20.0), NOTICE_SIZE);
-        let body = content.expand(4.5);
+        let body = content.expand(20.0);
         let (fill, edge) = (c.get(colours::WINDOW_BG), Stroke::new(1.5f32, c.get(colours::TEXT).gamma_multiply(0.5)));
         p.add(Shadow { offset: [0, 2], blur: 8, spread: 0, color: Color32::from_black_alpha(80) }.as_shape(body, CornerRadius::same(9)));
         p.rect_filled(body, CornerRadius::same(9), fill);

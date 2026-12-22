@@ -883,12 +883,7 @@ impl PluginUi for V2Ui {
     }
 
     fn param_name(&self, i: i32) -> String {
-        let n = self.inst.text(EFF_GET_PARAM_NAME, i);
-        if n.is_empty() {
-            format!("Parameter {}", i + 1)
-        } else {
-            n
-        }
+        self.inst.text(EFF_GET_PARAM_NAME, i)
     }
 
     fn param_value(&self, i: i32) -> f32 {

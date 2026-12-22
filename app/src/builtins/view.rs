@@ -214,8 +214,7 @@ impl Builtin {
         let (w, h) = (r.width(), r.height());
         let s = self.sh.clone();
         let rec = s.record.load(Relaxed);
-        let sound = self.extra.iter().find(|(k, _)| k.eq_ignore_ascii_case("soundFile")).map(|(_, v)| v.as_str()).unwrap_or("");
-        let sound_owned = sound.to_string();
+        let sound_owned = self.file.clone();
         if let Some(f) = chosen_file(file_box(ui, at(r, 0.0, 0.0, w - 84.0, 24.0), id.with("file"), c, &sound_owned, true), &sound_owned, true) {
             crate::settings::remember_sound(&f.display().to_string());
             if let Err(m) = self.load_loop(&f) {

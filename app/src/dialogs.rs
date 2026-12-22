@@ -30,7 +30,8 @@ pub struct ColourDraft {
 
 #[derive(Default)]
 pub struct Dialogs {
-    pub messages: Vec<(String, String)>,
+    /// (title, text, owner window when raised by a dialog of its own).
+    pub messages: Vec<(String, String, Option<ViewportId>)>,
     /// Counts the messages answered, so each one opens as a new window in the middle.
     pub message_no: u32,
     pub confirm: Option<Cmd>,
@@ -365,9 +366,12 @@ impl App {
     }
 
     fn message_window(&mut self, ctx: &Context) {
-        let Some((title, text)) = self.dlg.messages.first().cloned() else { return };
+        let Some((title, text, owner)) = self.dlg.messages.first().cloned() else { return };
         let mut ok = false;
-        let spec = Spec::new(subwin::id(("message", self.dlg.message_no)), &title, Kind::fit_between(300.0, 460.0));
+        let mut spec = Spec::new(subwin::id(("message", self.dlg.message_no)), &title, Kind::fit_between(300.0, 460.0));
+        if let Some(owner) = owner {
+            spec = spec.owner(owner);
+        }
         let close = subwin::show(ctx, spec, |ui| {
             ui.label(&text);
             ui.add_space(6.0);
@@ -704,11 +708,11 @@ impl App {
                     }
                 }
                 Err(e) => {
-                    self.message("Audio Device Error", &e);
+                    self.message_in(subwin::id("audio"), "Audio Device Error", &e);
                     if was_running && self.settings.audio != previous {
                         self.settings.audio = previous;
                         if let Err(e) = self.open_device() {
-                            self.message("Audio Device Error", &format!("Could not restore the previous audio devices. {e}"));
+                            self.message_in(subwin::id("audio"), "Audio Device Error", &format!("Could not restore the previous audio devices. {e}"));
                         }
                     }
                 }
@@ -776,7 +780,7 @@ impl App {
                     self.settings.colour_scheme = name;
                     self.settings.save();
                 }
-                Err(e) => self.message("File error", &format!("Could not save the colour scheme: {e}")),
+                Err(e) => self.message_in(subwin::id("colours"), "File error", &format!("Could not save the colour scheme: {e}")),
             }
         }
         if delete {

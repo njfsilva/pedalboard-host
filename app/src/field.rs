@@ -16,12 +16,11 @@ pub const HINT_FONT: f32 = 14.0;
 const PITCH: f32 = 13.0;
 /// Pins and their labels step 12 px (0x140074e40), though each pin adds 13 px to the box height.
 const PIN_STEP: f32 = 12.0;
-/// First pin centre below `r.top()`: the box component starts 1 px in, the first pin sits at 25
-/// and its centre is half a 12 px pin lower (0x140074e40).
-const PIN0: f32 = 1.0 + 25.0 + 6.0;
+/// First pin centre below `r.top()`: the first pin sits at 25 and its centre is half a
+/// 12 px pin lower (0x140074e40).
+const PIN0: f32 = 25.0 + 6.0;
 const SB: f32 = 18.0;
 const EDGE_SPACE: f32 = 10.0;
-const BTN: f32 = 16.0;
 
 pub enum Action {
     AddBuiltin(Kind, Pos2),
@@ -154,11 +153,13 @@ pub fn box_size(ui: &Ui, n: &Node, ignore_pin_names: bool) -> Vec2 {
     let widest = |names: Vec<String>| names.iter().map(|s| text_w(ui, s, font(LABEL_FONT))).fold(0.0f32, f32::max);
     let iw = widest((0..n.in_pins()).map(|i| n.in_name(i, ignore_pin_names)).collect());
     let ow = widest((0..n.out_pins()).map(|i| n.out_name(i, ignore_pin_names)).collect());
-    let mut w = (title + 20.0).max(iw + ow + 30.0);
+    // 0x140073d10: title + 20 (0x140284690) + 12 (0x140435dac) for processors, and
+    // title + 4 (0x14042f204) + 12 for the I/O boxes.
+    let pad = if n.is_io() { 16.0 } else { 32.0 };
+    let w = (title + pad).max(iw + ow + 30.0);
     let h = if n.is_io() {
         pins * PITCH + 34.0
     } else {
-        w = w.max(4.0 * (BTN + 2.0) + 20.0);
         pins * PITCH + 60.0
     };
     vec2(w.round(), h.round())
@@ -179,11 +180,10 @@ fn control_rect(r: Rect, cs: Vec2) -> Rect {
 }
 
 /// A pin's centre (0x140074e40): pins are 10×12 components at x = -5 (inputs) or width - 5
-/// (outputs) and y = 25 + 12k, so the centre sits on the box edge. `r.left() + 1` is the left edge
-/// of the original component, whose top is at `r.top() + 1`.
+/// (outputs) and y = 25 + 12k, so the centre sits on the box edge.
 fn pin_pos(r: Rect, out: bool, i: usize) -> Pos2 {
     let y = r.top() + PIN0 + PIN_STEP * i as f32;
-    if out { pos2(r.right(), y) } else { pos2(r.left() + 1.0, y) }
+    if out { pos2(r.right(), y) } else { pos2(r.left(), y) }
 }
 
 /// Pins (0x140075630): an 8×10 ellipse with a 1 px black outline, filled with the connection
@@ -583,12 +583,12 @@ impl Field {
                 // The box's buttons (0x1400716c0): "e" and "m" at the bottom left, "b" at the bottom
                 // right, and the delete cross in the title strip's right corner.
                 let text = c.get(colours::TEXT);
-                let er = Rect::from_min_size(pos2(r.left() + 11.0, r.bottom() - 30.0), vec2(20.0, 20.0));
+                let er = Rect::from_min_size(pos2(r.left() + 10.0, r.bottom() - 30.0), vec2(20.0, 20.0));
                 if button(&mut fu, er, id.with(("btn_e", nid)), 3.0, c, "Open plugin editor").clicked() {
                     act.push(Action::OpenEditor(nid));
                 }
                 text_at(&p, er.center().x, baseline(er, 12.0), Align::Center, "e", font(12.0), text);
-                let mr = Rect::from_min_size(pos2(r.left() + 33.0, r.bottom() - 30.0), vec2(24.0, 20.0));
+                let mr = Rect::from_min_size(pos2(r.left() + 32.0, r.bottom() - 30.0), vec2(24.0, 20.0));
                 if button(&mut fu, mr, id.with(("btn_m", nid)), 3.0, c, "Open mappings editor").clicked() {
                     act.push(Action::OpenMappings(nid));
                 }
@@ -603,7 +603,7 @@ impl Field {
                 }
                 // The cross is half-white over the border band, half-black when hovered, and moves a
                 // pixel down and right while pressed. Opaque, so the round caps don't show darker.
-                let xr = Rect::from_min_size(pos2(r.right() - 17.0, r.top() + 6.0), vec2(12.0, 12.0));
+                let xr = Rect::from_min_size(pos2(r.right() - 17.0, r.top() + 5.0), vec2(12.0, 12.0));
                 let x = fu.interact(xr, id.with(("btn_x", nid)), Sense::click());
                 let under = colours::over(c.get(colours::PLUGIN_BORDER), colours::over(Color32::from_black_alpha(128), c.get(colours::FIELD_BG)));
                 let xc = colours::over(if x.hovered() { Color32::from_black_alpha(128) } else { Color32::from_white_alpha(128) }, under);
