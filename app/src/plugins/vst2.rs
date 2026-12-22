@@ -68,6 +68,8 @@ const EFF_EDIT_GET_RECT: i32 = 13;
 const EFF_EDIT_OPEN: i32 = 14;
 const EFF_EDIT_CLOSE: i32 = 15;
 const EFF_EDIT_IDLE: i32 = 19;
+const EFF_GET_INPUT_PROPERTIES: i32 = 33;
+const EFF_GET_OUTPUT_PROPERTIES: i32 = 34;
 const EFF_GET_CHUNK: i32 = 23;
 const EFF_SET_CHUNK: i32 = 24;
 const EFF_PROCESS_EVENTS: i32 = 25;
@@ -149,6 +151,32 @@ struct ERect {
     left: i16,
     bottom: i16,
     right: i16,
+}
+
+/// VST2 pin properties (`effGetInputProperties`/`effGetOutputProperties`, 21/22).
+#[repr(C)]
+struct VstPinProperties {
+    label: [c_char; 64],
+    flags: i32,
+    arrangement_type: i32,
+    short_label: [c_char; 8],
+}
+
+const _: () = assert!(std::mem::size_of::<VstPinProperties>() == 80);
+
+/// Reads a VST2 pin's label with the plugin's own dispatcher. A non-zero result means the
+/// plugin filled the properties; otherwise the default "Input N"/"Output N" label stays.
+fn pin_label(inst: &Inst, input: bool, index: i32) -> String {
+    let mut props: VstPinProperties = unsafe { std::mem::zeroed() };
+    let op = if input { EFF_GET_INPUT_PROPERTIES } else { EFF_GET_OUTPUT_PROPERTIES };
+    // VST2 passes the pin index in `index` and 0 in `value`, as JUCE's VST host does.
+    let got = inst.call(op, index, 0, &mut props as *mut VstPinProperties as *mut c_void, 0.0);
+    if got != 0 {
+        let bytes = unsafe { std::slice::from_raw_parts(props.label.as_ptr() as *const u8, props.label.len()) };
+        c_text(bytes)
+    } else {
+        String::new()
+    }
 }
 
 /// Host-side data of one plugin instance, reachable from the callback through `resvd1`.
@@ -556,6 +584,8 @@ pub fn load(info: &PluginInfo, sr: f64, block: usize) -> Result<Loaded, String> 
     if name.is_empty() {
         name = inst.text(EFF_GET_EFFECT_NAME, 0);
     }
+    let in_names: Vec<String> = (0..ins as i32).map(|i| pin_label(&inst, true, i)).collect();
+    let out_names: Vec<String> = (0..outs as i32).map(|i| pin_label(&inst, false, i)).collect();
     let never_resizable = name == NEVER_RESIZABLE || path.file_stem().is_some_and(|s| s == NEVER_RESIZABLE);
     let inst = Arc::new(inst);
     let mut p = V2Proc {
@@ -572,7 +602,7 @@ pub fn load(info: &PluginInfo, sr: f64, block: usize) -> Result<Loaded, String> 
         outs,
     };
     p.alloc(block);
-    Ok(Loaded { ui: Box::new(V2Ui { inst, name, never_resizable, editor: None }), proc_: Box::new(p), ins, outs })
+    Ok(Loaded { ui: Box::new(V2Ui { inst, name, never_resizable, editor: None, in_names, out_names }), proc_: Box::new(p), ins, outs })
 }
 
 struct V2Proc {
@@ -781,6 +811,9 @@ struct V2Ui {
     name: String,
     never_resizable: bool,
     editor: Option<EditorWindow>,
+    /// Pin labels the plugin gave through effGetInput/OutputProperties, empty when none.
+    in_names: Vec<String>,
+    out_names: Vec<String>,
 }
 
 impl V2Ui {
@@ -1143,6 +1176,14 @@ impl PluginUi for V2Ui {
 
     fn latency(&self) -> u32 {
         self.inst.host.latency_samples.load(Relaxed)
+    }
+
+    fn input_name(&self, i: i32) -> String {
+        usize::try_from(i).ok().and_then(|i| self.in_names.get(i)).cloned().unwrap_or_default()
+    }
+
+    fn output_name(&self, i: i32) -> String {
+        usize::try_from(i).ok().and_then(|i| self.out_names.get(i)).cloned().unwrap_or_default()
     }
 }
 

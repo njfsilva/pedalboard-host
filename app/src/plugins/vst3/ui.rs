@@ -22,11 +22,23 @@ pub struct V3Ui {
     view: Option<Com<PlugViewVtbl>>,
     win: Option<EditorWindow>,
     frame: *mut Frame,
+    /// Channel labels from the component's audio bus names, empty where none were given.
+    in_names: Vec<String>,
+    out_names: Vec<String>,
 }
 
 impl V3Ui {
-    pub(super) fn new(inst: Arc<Instance>, name: String, params: Vec<Param>, shared: Arc<Shared>, from_audio: rtrb::Consumer<(u32, f64)>) -> V3Ui {
-        V3Ui { inst, name, params, shared, from_audio, view: None, win: None, frame: new_frame() }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        inst: Arc<Instance>,
+        name: String,
+        params: Vec<Param>,
+        shared: Arc<Shared>,
+        from_audio: rtrb::Consumer<(u32, f64)>,
+        in_names: Vec<String>,
+        out_names: Vec<String>,
+    ) -> V3Ui {
+        V3Ui { inst, name, params, shared, from_audio, view: None, win: None, frame: new_frame(), in_names, out_names }
     }
 
     fn controller(&self) -> Option<&Com<EditControllerVtbl>> {
@@ -310,6 +322,14 @@ impl PluginUi for V3Ui {
 
     fn latency(&self) -> u32 {
         self.inst.latency_samples.load(Relaxed)
+    }
+
+    fn input_name(&self, i: i32) -> String {
+        usize::try_from(i).ok().and_then(|i| self.in_names.get(i)).cloned().unwrap_or_default()
+    }
+
+    fn output_name(&self, i: i32) -> String {
+        usize::try_from(i).ok().and_then(|i| self.out_names.get(i)).cloned().unwrap_or_default()
     }
 }
 

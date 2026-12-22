@@ -1090,7 +1090,7 @@ impl eframe::App for App {
             // The view is (0, 0, W, H-40) in the original's layout code, but its drawn edges
             // (scrollbar rims, corner) sit one pixel lower in the original's picture.
             let field_r = Rect::from_min_max(panel.min, pos2(panel.right(), panel.bottom() - BAR_H + 1.0));
-            let acts = self.field.show(ui, field_r, &mut self.graph, &self.scheme, &self.settings.plugins);
+            let acts = self.field.show(ui, field_r, &mut self.graph, &self.scheme, &self.settings.plugins, self.settings.ignore_pin_names);
             let board_took_drop = acts.iter().any(|a| matches!(a, Action::FilesDropped(..)));
             self.apply(acts);
             self.refresh_latency();

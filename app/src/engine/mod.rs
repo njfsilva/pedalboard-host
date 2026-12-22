@@ -804,6 +804,7 @@ impl Engine {
     pub fn mixed_delay(&self) -> Option<bridge::Delay> {
         match self.device.as_ref()? {
             Device::Mixed(d) => d.delay(self.info.as_ref()?),
+            Device::Cpal(d) => d.delay(),
             _ => None,
         }
     }

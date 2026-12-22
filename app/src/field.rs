@@ -145,15 +145,15 @@ pub struct Field {
 
 /// Box size (0x140073d10): pins × 13 + 34 for the I/O boxes, + 60 for processors (room for the
 /// button row). Built-ins are sized from their control alone (see `builtin_box`).
-pub fn box_size(ui: &Ui, n: &Node) -> Vec2 {
+pub fn box_size(ui: &Ui, n: &Node, ignore_pin_names: bool) -> Vec2 {
     let title = text_w(ui, n.title(), bold(TITLE_FONT));
     let pins = n.in_pins().max(n.out_pins()) as f32;
     if let NodeKind::Builtin(b) = &n.kind {
         return builtin_box(title, b.kind.control_size());
     }
     let widest = |names: Vec<String>| names.iter().map(|s| text_w(ui, s, font(LABEL_FONT))).fold(0.0f32, f32::max);
-    let iw = widest((0..n.in_pins()).map(|i| n.in_name(i)).collect());
-    let ow = widest((0..n.out_pins()).map(|i| n.out_name(i)).collect());
+    let iw = widest((0..n.in_pins()).map(|i| n.in_name(i, ignore_pin_names)).collect());
+    let ow = widest((0..n.out_pins()).map(|i| n.out_name(i, ignore_pin_names)).collect());
     let mut w = (title + 20.0).max(iw + ow + 30.0);
     let h = if n.is_io() {
         pins * PITCH + 34.0
@@ -330,11 +330,11 @@ impl Field {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn show(&mut self, ui: &mut Ui, field: Rect, g: &mut Graph, c: &Scheme, plugins: &[PluginInfo]) -> Vec<Action> {
+    pub fn show(&mut self, ui: &mut Ui, field: Rect, g: &mut Graph, c: &Scheme, plugins: &[PluginInfo], ignore_pin_names: bool) -> Vec<Action> {
         let mut act = Vec::new();
         let screen_view = Rect::from_min_max(field.min, field.max - vec2(SB, SB));
         let id = Id::new("pedal_field");
-        let sizes: Vec<Vec2> = g.nodes.iter().map(|n| box_size(ui, n)).collect();
+        let sizes: Vec<Vec2> = g.nodes.iter().map(|n| box_size(ui, n, ignore_pin_names)).collect();
         let bounds = g.nodes.iter().zip(&sizes).fold(Rect::NOTHING, |r, (n, s)| r.union(Rect::from_min_size(n.pos, *s)));
         let start = bounds.min.to_vec2().min(Vec2::ZERO);
         let bounds = bounds.translate(-start);
@@ -556,10 +556,12 @@ impl Field {
             }
             if !matches!(n.kind, NodeKind::Builtin(_)) {
                 for k in 0..n.in_pins() {
-                    text_at(&p, o.x + 10.0, o.y + 36.0 + PIN_STEP * k as f32, Align::Min, &n.in_name(k), font(LABEL_FONT), label_col);
+                    let name = n.in_name(k, ignore_pin_names);
+                    text_at(&p, o.x + 10.0, o.y + 36.0 + PIN_STEP * k as f32, Align::Min, &name, font(LABEL_FONT), label_col);
                 }
                 for k in 0..n.out_pins() {
-                    text_at(&p, r.right() - 10.0, o.y + 36.0 + PIN_STEP * k as f32, Align::Max, &n.out_name(k), font(LABEL_FONT), label_col);
+                    let name = n.out_name(k, ignore_pin_names);
+                    text_at(&p, r.right() - 10.0, o.y + 36.0 + PIN_STEP * k as f32, Align::Max, &name, font(LABEL_FONT), label_col);
                 }
             }
             for (out, count) in [(false, n.in_pins()), (true, n.out_pins())] {
@@ -570,7 +572,7 @@ impl Field {
                     let pin = Pin { node: nid, out, pin: k, param, at };
                     pins.push(pin);
                     let hit = Rect::from_center_size(at + vec2(if out { -3.0 } else { 3.0 }, 0.0), vec2(12.0, PIN_STEP));
-                    let name = if out { n.out_name(k) } else { n.in_name(k) };
+                    let name = if out { n.out_name(k, ignore_pin_names) } else { n.in_name(k, ignore_pin_names) };
                     let pr = fu.interact(hit, id.with(("pin", nid, out, k)), Sense::drag()).on_hover_text(name);
                     if pr.drag_started() {
                         self.wire = Some(WireDrag { start: pin, follow_channels: fu.input(|i| i.modifiers.shift) });
@@ -916,7 +918,7 @@ mod tests {
             let _ = self.ctx.run(input, |ctx| {
                 CentralPanel::default().show(ctx, |ui| {
                     *field_r = ui.max_rect();
-                    acts.extend(field.show(ui, *field_r, g, &Scheme::default(), &[]));
+                    acts.extend(field.show(ui, *field_r, g, &Scheme::default(), &[], false));
                 });
             });
             acts

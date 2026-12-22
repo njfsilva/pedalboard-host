@@ -240,6 +240,41 @@ impl Instance {
         let [ins, outs] = dirs;
         (ins, outs)
     }
+
+    /// Labels for the audio buses' channels, taken from the component's bus names. VST3 has no
+    /// per-pin names, so a multi-channel bus shows its name followed by the channel number
+    /// ("Input 1", "Input 2" for a bus called "Input"). Empty labels fall back to "Input N".
+    unsafe fn bus_names(&self, dir: i32) -> Vec<String> {
+        let c = &self.component;
+        let mut buses = Vec::new();
+        for b in 0..(c.vt().get_bus_count)(c.ptr(), MEDIA_AUDIO, dir).clamp(0, 16) {
+            let mut info: BusInfo = zeroed();
+            if (c.vt().get_bus_info)(c.ptr(), MEDIA_AUDIO, dir, b, &mut info) != OK {
+                continue;
+            }
+            buses.push((wstr(&info.name).trim().to_string(), info.channel_count.clamp(0, 64) as usize));
+        }
+        bus_channel_names(&buses)
+    }
+}
+
+/// Expands bus names to one label per channel. A multi-channel bus adds the channel number so
+/// a bus called "Input" gives "Input 1", "Input 2"; an unnamed bus leaves empty labels for the
+/// default "Input N"/"Output N" fallback.
+fn bus_channel_names(buses: &[(String, usize)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, count) in buses {
+        for ch in 0..*count {
+            out.push(if name.is_empty() {
+                String::new()
+            } else if *count > 1 {
+                format!("{name} {}", ch + 1)
+            } else {
+                name.clone()
+            });
+        }
+    }
+    out
 }
 
 impl Drop for Instance {
@@ -358,6 +393,8 @@ pub fn load(info: &PluginInfo, sample_rate: f64, block: usize) -> Result<Loaded,
         }
         inst.attach_controller(&f);
         let (in_ch, out_ch) = inst.setup_buses();
+        let in_names = inst.bus_names(DIR_IN);
+        let out_names = inst.bus_names(DIR_OUT);
         let (to_audio, from_ui) = rtrb::RingBuffer::new(1024);
         let (to_ui, from_audio) = rtrb::RingBuffer::new(1024);
         let shared = Arc::new(Shared { to_audio: Mutex::new(to_audio), processing: Mutex::new(from_ui), restart: AtomicI32::new(0) });
@@ -375,7 +412,7 @@ pub fn load(info: &PluginInfo, sample_rate: f64, block: usize) -> Result<Loaded,
         let name = if info.name.is_empty() { class.name.clone() } else { info.name.clone() };
         let ids = params.iter().map(|p| p.id).collect();
         let proc_ = processor::V3Proc::new(inst.clone(), in_ch, out_ch, ids, midi_map, shared.clone(), to_ui, block);
-        let ui = ui::V3Ui::new(inst, name, params, shared, from_audio);
+        let ui = ui::V3Ui::new(inst, name, params, shared, from_audio, in_names, out_names);
         Ok(Loaded { ui: Box::new(ui), proc_: Box::new(proc_), ins, outs })
     }
 }
@@ -386,6 +423,12 @@ mod tests {
     use crate::engine::{ProcessArgs, Transport};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE};
+
+    #[test]
+    fn vst3_bus_names_expand_to_one_label_per_channel() {
+        let names = bus_channel_names(&[("Input".into(), 2), ("Sidechain".into(), 1), ("".into(), 2)]);
+        assert_eq!(names, vec!["Input 1", "Input 2", "Sidechain", "", ""]);
+    }
 
     #[test]
     #[ignore = "requires FabFilter Pro-L 2, with PRO_L_VST3 pointing to the installed plug-in"]

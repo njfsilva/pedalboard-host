@@ -94,6 +94,17 @@ pub trait PluginUi {
     /// Services the editor and returns true when the latency display needs refreshing.
     fn idle(&mut self) -> bool;
     fn latency(&self) -> u32;
+    /// The plugin's own label for an input channel, empty when it supplies none. The original
+    /// asks AudioProcessor::getInputChannelName (vtable slot 0x30) unless IgnorePinNames is on
+    /// (box layout 0x140073d10).
+    fn input_name(&self, _i: i32) -> String {
+        String::new()
+    }
+    /// The plugin's own label for an output channel, empty when it supplies none
+    /// (AudioProcessor::getOutputChannelName, vtable slot 0x38, 0x140073d10).
+    fn output_name(&self, _i: i32) -> String {
+        String::new()
+    }
 }
 
 pub struct Loaded {

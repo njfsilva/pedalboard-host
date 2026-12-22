@@ -26,7 +26,7 @@ The same window sets how MIDI reaches that processor. These choices are saved in
 
 An OSC MIDI message can carry a MIDI argument (the status byte and the two data bytes; the port byte is ignored), or three integers, or three floats. The result is filtered by **MIDI Channel**.
 
-To send MIDI from one plugin into another, cable the first plugin's param pin to the second plugin's param pin. The notes the first plugin produces in each block are delivered to the second, then filtered by the second plugin's **MIDI Channel**. A plugin has to offer those notes; some only change sound and send nothing on. VST3 plugins pass note on, note off and polyphonic key pressure. Other MIDI they generate is not passed on.
+To send MIDI from one plugin into another, cable the first plugin's param pin to the second plugin's param pin. The notes the first plugin produces in each block are delivered to the second, then filtered by the second plugin's **MIDI Channel**. A plugin has to offer those notes; some only change sound and send nothing on. VST2 plugins pass on every channel message they emit. VST3 plugins pass note on, note off, polyphonic key pressure, controllers (CC), channel aftertouch, pitch bend, program change and the common system messages; other MIDI they generate is not passed on.
 
 For an OSC parameter mapping, **Value** is which float in the message controls the parameter, counting from zero. Files from the original, and older files from this host that stored the plugin parameter in that field, still load.
 

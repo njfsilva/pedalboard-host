@@ -309,6 +309,7 @@
     {"name": "asio restart delay", "group": "audio device", "value": 500, "unit": "ms", "source": "restart request 0x1400a7920 (startTimer 500)"},
     {"name": "asio restart retry while its control panel is open", "group": "audio device", "value": 100, "unit": "ms", "source": "timer callback 0x1400a5bb0"},
     {"name": "asio sample rate change notice", "group": "audio device", "value": "ignored", "source": "sampleRateDidChange 0x1401adc20 (empty)"},
+    {"name": "wasapi input at a different rate than output is resampled by the audio bridge", "group": "audio device", "value": true, "estimated": true},
     {"name": "automatic device restarts allowed per 15 s", "group": "audio device", "value": 4, "estimated": true},
     {"name": "freeze note after the window stops answering", "group": "timing", "value": 5, "unit": "s", "estimated": true},
     {"name": "keep 1 ms timers while hidden or silent", "group": "timing", "value": true, "estimated": true},
@@ -619,6 +620,9 @@
     {"name": "test tone frequency", "group": "audio", "value": 440, "unit": "Hz", "estimated": true},
     {"name": "test tone length", "group": "audio", "value": 0.5, "unit": "s", "estimated": true},
     {"name": "looper writes", "group": "looper", "value": "16-bit stereo WAV", "source": "LooperProcessor::handleAsyncUpdate"},
-    {"name": "looper memory cap", "group": "looper", "value": 120, "unit": "s", "estimated": true}
+    {"name": "looper memory cap", "group": "looper", "value": 120, "unit": "s", "estimated": true},
+    {"name": "ignore plugin pin names default", "group": "settings", "value": false, "source": "checkbox ignorePinNamesButton constructor 0x140081dc0, property IgnorePinNames read 0x140073e0b and 0x140073e6f"},
+    {"name": "pin names when IgnorePinNames is on", "group": "ui", "value": "Input N / Output N", "source": "function 0x140073d10"},
+    {"name": "pin names when IgnorePinNames is off", "group": "ui", "value": "AudioProcessor getInputChannelName (vtable slot 0x30) / getOutputChannelName (slot 0x38)", "source": "function 0x140073d10"}
   ]
 }

@@ -56,6 +56,11 @@ fn pick_channels(want: &[u32], total: usize) -> Vec<u32> {
     }
 }
 
+/// Whether input and output run at the same rate; otherwise the audio bridge converts between them.
+fn same_rate(input: f64, output: f64) -> bool {
+    (input - output).abs() < 0.5
+}
+
 fn input_config(d: &cpal::Device, sr: u32) -> Option<cpal::SupportedStreamConfig> {
     let def = d.default_input_config().ok()?;
     if def.sample_rate().0 == sr {
@@ -206,6 +211,7 @@ fn build_input(dev: &cpal::Device, conf: &cpal::StreamConfig, fmt: SampleFormat,
 pub struct CpalDevice {
     out_stream: cpal::Stream,
     in_stream: Option<cpal::Stream>,
+    timing: Option<Arc<bridge::Timing>>,
     failed: Arc<AtomicBool>,
 }
 
@@ -289,15 +295,17 @@ pub(super) struct InputSetup {
 }
 
 impl InputSetup {
-    pub fn probe(cfg: &AudioConfig, rate: u32, mixed: bool) -> Result<Option<Self>, String> {
+    /// Finds the chosen input device and a stream format that works. If the device can't run at
+    /// the output's rate, its own default format is used; the audio bridge converts between rates.
+    pub fn probe(cfg: &AudioConfig, rate: u32, exact: bool) -> Result<Option<Self>, String> {
         if cfg.input_device == NO_INPUT {
             return Ok(None);
         }
-        let dev = find(true, &cfg.input_device, mixed).ok_or_else(|| format!("Windows audio input '{}' is unavailable.", cfg.input_device))?;
+        let dev = find(true, &cfg.input_device, exact).ok_or_else(|| format!("Windows audio input '{}' is unavailable.", cfg.input_device))?;
         let name = dev.name().unwrap_or_else(|_| "Windows audio input".into());
-        let config = input_config(&dev, rate).or_else(|| {
-            if mixed { dev.default_input_config().ok() } else { None }
-        }).ok_or_else(|| format!("Could not open the input format for {name}."))?;
+        let config = input_config(&dev, rate)
+            .or_else(|| dev.default_input_config().ok())
+            .ok_or_else(|| format!("Could not open the input format for {name}."))?;
         let active = pick_channels(&cfg.input_channels, config.channels() as usize);
         Ok(Some(Self { dev, config, name, active }))
     }
@@ -322,19 +330,39 @@ impl CpalDevice {
         let failed = Arc::new(AtomicBool::new(false));
         let mut in_stream = None;
         let mut ring = None;
-        if let Ok(Some(input)) = InputSetup::probe(cfg, output.info.sample_rate as u32, false) {
+        let mut mixed = None;
+        let mut timing = None;
+        if let Some(input) = InputSetup::probe(cfg, output.info.sample_rate as u32, true)? {
             output.info.in_names = input.names();
             if !input.active.is_empty() {
-                let (tx, rx) = rtrb::RingBuffer::new(output.info.in_names.len() * SCRATCH * 4);
-                if let Ok(stream) = input.build(InputSink::Native(tx), failed.clone()) {
+                if same_rate(input.rate(), output.info.sample_rate) {
+                    let (tx, rx) = rtrb::RingBuffer::new(output.info.in_names.len() * SCRATCH * 4);
+                    let stream = input.build(InputSink::Native(tx), failed.clone())?;
                     output.info.active_ins = input.active;
                     in_stream = Some(stream);
                     ring = Some(rx);
+                } else {
+                    // The input runs at its own rate: resample and follow its clock through the bridge.
+                    let t = bridge::Timing::new(input.rate(), 0, output.info.sample_rate, output.info.out_latency);
+                    let (writer, reader) = bridge::connect(input.active.len(), output.info.sample_rate, output.info.block.max(SCRATCH), t.clone());
+                    let stream = input.build(InputSink::Mixed(writer, input.active.clone(), t.clone()), failed.clone())?;
+                    output.info.active_ins = input.active;
+                    output.info.mixed = Some(t.clone());
+                    in_stream = Some(stream);
+                    mixed = Some(reader);
+                    timing = Some(t);
                 }
             }
         }
-        let out_stream = output.build(runtime, ring, None, failed.clone())?;
-        Ok((CpalDevice { out_stream, in_stream, failed }, output.info))
+        if in_stream.is_none() {
+            output.info.in_latency = 0;
+        }
+        let out_stream = output.build(runtime, ring, mixed, failed.clone())?;
+        Ok((CpalDevice { out_stream, in_stream, timing, failed }, output.info))
+    }
+
+    pub fn delay(&self) -> Option<bridge::Delay> {
+        self.timing.as_ref().map(|t| t.delay())
     }
 
     pub fn start(&mut self) -> Result<(), String> {

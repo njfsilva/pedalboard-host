@@ -230,24 +230,31 @@ impl Processor for V3Proc {
                 break;
             }
             let frame = e.sample_offset.max(0) as u32;
-            let (status, d1, d2) = unsafe {
+            let (status, d1, d2, len) = unsafe {
                 match e.kind {
                     EVENT_NOTE_ON => {
                         let b = e.body.note_on;
-                        (0x90 | (b.channel as u8 & 0x0F), b.pitch as u8 & 0x7F, (b.velocity * 127.0).round().clamp(0.0, 127.0) as u8)
+                        let vel = (b.velocity * 127.0).round().clamp(0.0, 127.0) as u8;
+                        // Note-on with velocity 0 is a note-off in MIDI and for receivers.
+                        let status = if vel == 0 { 0x80 } else { 0x90 } | (b.channel as u8 & 0x0F);
+                        (status, b.pitch as u8 & 0x7F, vel, 3)
                     }
                     EVENT_NOTE_OFF => {
                         let b = e.body.note_off;
-                        (0x80 | (b.channel as u8 & 0x0F), b.pitch as u8 & 0x7F, (b.velocity * 127.0).round().clamp(0.0, 127.0) as u8)
+                        (0x80 | (b.channel as u8 & 0x0F), b.pitch as u8 & 0x7F, (b.velocity * 127.0).round().clamp(0.0, 127.0) as u8, 3)
                     }
                     EVENT_POLY_PRESSURE => {
                         let b = e.body.poly;
-                        (0xA0 | (b.channel as u8 & 0x0F), b.pitch as u8 & 0x7F, (b.pressure * 127.0).round().clamp(0.0, 127.0) as u8)
+                        (0xA0 | (b.channel as u8 & 0x0F), b.pitch as u8 & 0x7F, (b.pressure * 127.0).round().clamp(0.0, 127.0) as u8, 3)
                     }
+                    EVENT_MIDI_CC_OUT => match legacy_midi_cc(e.body.midi_cc) {
+                        Some(bytes) => bytes,
+                        None => continue,
+                    },
                     _ => continue,
                 }
             };
-            out[n] = MidiEvent { frame, len: 3, data: [status, d1, d2] };
+            out[n] = MidiEvent { frame, len, data: [status, d1, d2] };
             n += 1;
         }
         self.events_out.clear();
@@ -259,5 +266,48 @@ impl Processor for V3Proc {
             self.params_in.add(id, 0, value as f64);
             let _ = self.to_ui.push((id, value as f64));
         }
+    }
+}
+
+/// Turns a LegacyMIDICCOutEvent body into a MIDI message and its byte length:
+/// 0-127 CC, 128 channel pressure, 129 pitch bend (value = LSB, value2 = MSB),
+/// 130 program change, 131 poly pressure (value = pitch, value2 = pressure), and the
+/// channel/system messages up to 140.
+fn legacy_midi_cc(b: MidiCcOut) -> Option<(u8, u8, u8, u8)> {
+    let ch = b.channel & 0x0F;
+    let v = b.value & 0x7F;
+    let v2 = b.value2 & 0x7F;
+    match b.control_number {
+        0..=127 => Some((0xB0 | ch, b.control_number, v, 3)),
+        128 => Some((0xD0 | ch, v, 0, 2)),
+        129 => Some((0xE0 | ch, v, v2, 3)),
+        130 => Some((0xC0 | ch, v, 0, 2)),
+        131 => Some((0xA0 | ch, v, v2, 3)),
+        132 => Some((0xF1, v, 0, 2)),
+        133 => Some((0xF3, v, 0, 2)),
+        134 => Some((0xF2, v, v2, 3)),
+        136 => Some((0xF6, 0, 0, 1)),
+        137 => Some((0xFA, 0, 0, 1)),
+        138 => Some((0xFB, 0, 0, 1)),
+        139 => Some((0xFC, 0, 0, 1)),
+        140 => Some((0xFE, 0, 0, 1)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vst3_legacy_midi_cc_events_become_midi_messages() {
+        assert_eq!(legacy_midi_cc(MidiCcOut { control_number: 7, channel: 2, value: 100, value2: 0 }), Some((0xB2, 7, 100, 3)));
+        assert_eq!(legacy_midi_cc(MidiCcOut { control_number: 128, channel: 0, value: 64, value2: 0 }), Some((0xD0, 64, 0, 2)));
+        // Pitch bend: value is the low 7 bits, value2 the high 7 bits.
+        assert_eq!(legacy_midi_cc(MidiCcOut { control_number: 129, channel: 15, value: 5, value2: 96 }), Some((0xEF, 5, 96, 3)));
+        assert_eq!(legacy_midi_cc(MidiCcOut { control_number: 130, channel: 1, value: 12, value2: 0 }), Some((0xC1, 12, 0, 2)));
+        assert_eq!(legacy_midi_cc(MidiCcOut { control_number: 131, channel: 0, value: 60, value2: 99 }), Some((0xA0, 60, 99, 3)));
+        assert_eq!(legacy_midi_cc(MidiCcOut { control_number: 139, channel: 0, value: 0, value2: 0 }), Some((0xFC, 0, 0, 1)));
+        assert_eq!(legacy_midi_cc(MidiCcOut { control_number: 255, channel: 0, value: 0, value2: 0 }), None);
     }
 }

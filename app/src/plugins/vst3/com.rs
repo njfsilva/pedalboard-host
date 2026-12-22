@@ -87,6 +87,8 @@ pub const CTX_CONT_TIME_VALID: u32 = 1 << 17;
 pub const EVENT_NOTE_ON: u16 = 0;
 pub const EVENT_NOTE_OFF: u16 = 1;
 pub const EVENT_POLY_PRESSURE: u16 = 3;
+/// VST3's kLegacyMIDICCOutEvent is 65535 (type 8 is a note-expression event).
+pub const EVENT_MIDI_CC_OUT: u16 = 65535;
 pub const EVENT_IS_LIVE: u16 = 1;
 
 /// MIDI controller numbers past the 128 CCs that `IMidiMapping` understands.
@@ -257,12 +259,24 @@ pub struct PolyPressure {
     pub note_id: i32,
 }
 
+/// `LegacyMIDICCOutEvent` (event kind 8): a CC (control 0-127), aftertouch (128) or pitch bend
+/// (129) sent by the plugin. `value` is the data/LSB byte, `value2` the MSB for pitch bend.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MidiCcOut {
+    pub control_number: u8,
+    pub channel: u8,
+    pub value: u8,
+    pub value2: u8,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union EventBody {
     pub note_on: NoteOn,
     pub note_off: NoteOff,
     pub poly: PolyPressure,
+    pub midi_cc: MidiCcOut,
     pub raw: [u64; 3],
 }
 

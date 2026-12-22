@@ -827,11 +827,10 @@ impl App {
                 if let Some(i) = info {
                     ui.label(format!("Audio: {} ({}), {} Hz, {} samples", i.name, i.backend, i.sample_rate, i.block));
                 }
-                ui.collapsing("Missing features from Pedalboard2 for Windows", |ui| {
+                ui.label("MIDI can pass from one plugin into another. VST2 plugins can pass the channel messages they send out; VST3 plugins pass notes, polyphonic key pressure, controllers, channel aftertouch, pitch bend, program change and common system messages. Some plugins only change sound and send nothing on.");
+                ui.collapsing("Differences and limits from Pedalboard2 for Windows", |ui| {
                     for (area, detail) in [
                         ("Looper length", "A take is also saved as a sound file and reopened with the patch. A new take still stops at two minutes, which is this program's own limit; the original is limited only by disk space."),
-                        ("MIDI from plugins", "Notes can pass from one plugin into another. A plugin has to offer those notes; some only change sound and send nothing on."),
-                        ("Pin names", "Boxes still label pins Input 1, Output 1 and so on, even when a plugin gives those pins names. Options has the switch, and it is not used yet."),
                         ("DirectSound", "The original could use the old DirectSound devices. This program uses ASIO and Windows audio (WASAPI) instead."),
                     ] {
                         ui.strong(area);

@@ -97,19 +97,39 @@ impl Node {
     pub fn out_pin(&self, ch: u32) -> Option<usize> {
         if ch == MIDI_PIN { self.param_out().then_some(self.outs) } else { ((ch as usize) < self.outs).then_some(ch as usize) }
     }
-    /// Channel names as the original's graph I/O processors report them.
-    pub fn in_name(&self, pin: usize) -> String {
+    /// The label the plugin gives a channel, if any. IgnorePinNames (0x140073d10) keeps the
+    /// plain "Input N"/"Output N" names instead.
+    fn plugin_pin_name(&self, input: bool, pin: usize) -> Option<String> {
+        let NodeKind::Plugin(p) = &self.kind else { return None };
+        let name = if input { p.input_name(pin as i32) } else { p.output_name(pin as i32) };
+        let name = name.trim();
+        (!name.is_empty()).then(|| name.to_string())
+    }
+    /// Channel names as the original's graph I/O processors report them, with plugin pin names
+    /// shown unless "Ignore plugin pin names" is on (0x140073d10: AudioProcessor vtable slots
+    /// 0x30/0x38 when IgnorePinNames is false, otherwise "Input N"/"Output N").
+    pub fn in_name(&self, pin: usize, ignore_pin_names: bool) -> String {
         if pin >= self.ins {
             return "param".into();
+        }
+        if !ignore_pin_names {
+            if let Some(name) = self.plugin_pin_name(true, pin) {
+                return name;
+            }
         }
         match self.kind {
             NodeKind::AudioOut => format!("Output {}", pin + 1),
             _ => format!("Input {}", pin + 1),
         }
     }
-    pub fn out_name(&self, pin: usize) -> String {
+    pub fn out_name(&self, pin: usize, ignore_pin_names: bool) -> String {
         if pin >= self.outs {
             return "param".into();
+        }
+        if !ignore_pin_names {
+            if let Some(name) = self.plugin_pin_name(false, pin) {
+                return name;
+            }
         }
         match self.kind {
             NodeKind::AudioIn => format!("Input {}", pin + 1),
@@ -778,5 +798,67 @@ mod tests {
         assert_eq!(back.node(id).map(|n| (n.title(), n.name())), Some(("Amp", AUDIO_OUT)));
         assert!(back.nodes.iter().filter(|n| n.id != id).all(|n| n.user_name.is_empty() && n.title() == n.name()));
         assert_eq!((back.midi_maps.len(), back.osc_maps.len()), (1, 1));
+    }
+
+    struct NamedPlugin {
+        ins: Vec<String>,
+        outs: Vec<String>,
+    }
+
+    impl PluginUi for NamedPlugin {
+        fn name(&self) -> String { "Named".into() }
+        fn num_params(&self) -> i32 { 0 }
+        fn param_name(&self, _: i32) -> String { String::new() }
+        fn param_value(&self, _: i32) -> f32 { 0.0 }
+        fn param_text(&self, _: i32) -> String { String::new() }
+        fn set_param(&mut self, _: i32, _: f32) {}
+        fn num_programs(&self) -> i32 { 0 }
+        fn program(&self) -> i32 { 0 }
+        fn set_program(&mut self, _: i32) {}
+        fn program_name(&self, _: i32) -> String { String::new() }
+        fn get_state(&mut self) -> Vec<u8> { Vec::new() }
+        fn set_state(&mut self, _: &[u8]) -> bool { true }
+        fn has_editor(&self) -> bool { false }
+        fn open_editor(&mut self, _: isize, _: bool, _: bool) -> Result<(), String> { Ok(()) }
+        fn editor_open(&self) -> bool { false }
+        fn close_editor(&mut self) {}
+        fn idle(&mut self) -> bool { false }
+        fn latency(&self) -> u32 { 0 }
+        fn input_name(&self, i: i32) -> String { self.ins.get(i as usize).cloned().unwrap_or_default() }
+        fn output_name(&self, i: i32) -> String { self.outs.get(i as usize).cloned().unwrap_or_default() }
+    }
+
+    #[test]
+    fn plugin_pin_names_show_unless_ignored_with_input_n_fallback() {
+        let info = internal_info("Named", 2, 2);
+        let node = Node {
+            id: 9,
+            kind: NodeKind::Plugin(Box::new(NamedPlugin {
+                ins: vec!["Guitar".into(), "".into()],
+                outs: vec!["Amp L".into(), "Amp R".into()],
+            })),
+            info,
+            pos: Pos2::ZERO,
+            cell: NodeCell::new(9, None),
+            ins: 2,
+            outs: 2,
+            user_name: String::new(),
+            user_preset: None,
+            midi_channel: 0,
+            osc_midi: String::new(),
+            ui_x: 0,
+            ui_y: 0,
+            window_open: false,
+        };
+        // IgnorePinNames off (default): plugin labels, or "Input N"/"Output N" where it gives none.
+        assert_eq!(node.in_name(0, false), "Guitar");
+        assert_eq!(node.in_name(1, false), "Input 2");
+        assert_eq!(node.out_name(0, false), "Amp L");
+        assert_eq!(node.out_name(1, false), "Amp R");
+        // IgnorePinNames on: always the plain names, as 0x140073d10 does.
+        assert_eq!(node.in_name(0, true), "Input 1");
+        assert_eq!(node.out_name(1, true), "Output 2");
+        assert_eq!(node.in_name(2, false), "param");
+        assert_eq!(node.out_name(2, true), "param");
     }
 }
