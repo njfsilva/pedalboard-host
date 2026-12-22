@@ -1,6 +1,11 @@
-//! Windows Audio (WASAPI shared mode) endpoints for native and mixed-system routes.
+//! Windows Audio (WASAPI) endpoints for native and mixed-system routes.
+//!
+//! Low-latency shared mode (IAudioClient3, 3 ms class periods) is tried first for 32-bit float
+//! mix formats. cpal's shared-mode streams remain the fallback for unsupported formats,
+//! endpoints and older Windows builds.
 
-use super::{bridge, AudioRuntime, DeviceInfo};
+use super::{bridge, rt, AudioRuntime, DeviceInfo};
+use super::wasapi_ll as ll;
 use crate::settings::AudioConfig;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
@@ -44,7 +49,7 @@ fn find(input: bool, name: &str, exact: bool) -> Option<cpal::Device> {
     }
 }
 
-fn pick_channels(want: &[u32], total: usize) -> Vec<u32> {
+pub(super) fn pick_channels(want: &[u32], total: usize) -> Vec<u32> {
     if want.is_empty() {
         return Vec::new();
     }
@@ -72,7 +77,7 @@ fn input_config(d: &cpal::Device, sr: u32) -> Option<cpal::SupportedStreamConfig
         .map(|c| c.with_sample_rate(cpal::SampleRate(sr)))
 }
 
-struct OutCb {
+pub(super) struct OutCb {
     runtime: Arc<Mutex<AudioRuntime>>,
     ring: Option<rtrb::Consumer<f32>>,
     mixed: Option<bridge::Reader>,
@@ -90,16 +95,56 @@ struct OutCb {
 unsafe impl Send for OutCb {}
 
 impl OutCb {
-    fn render<T: SizedSample + FromSample<f32>>(&mut self, data: &mut [T], info: &cpal::OutputCallbackInfo, rate: f64) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        runtime: Arc<Mutex<AudioRuntime>>,
+        ring: Option<rtrb::Consumer<f32>>,
+        mixed: Option<bridge::Reader>,
+        in_width: usize,
+        in_active: Vec<u32>,
+        out_width: usize,
+        out_active: Vec<u32>,
+    ) -> Self {
+        let in_active: Vec<usize> = in_active.into_iter().map(|c| c as usize).collect();
+        let out_active: Vec<usize> = out_active.into_iter().map(|c| c as usize).collect();
+        let mut scratch_in = vec![vec![0f32; SCRATCH]; in_active.len()];
+        let mut scratch_out = vec![vec![0f32; SCRATCH]; out_active.len()];
+        for b in scratch_in.iter().chain(scratch_out.iter()) {
+            rt::lock_slice(b);
+        }
+        let in_ptrs = scratch_in.iter_mut().map(|b| b.as_ptr()).collect();
+        let out_ptrs = scratch_out.iter_mut().map(|b| b.as_mut_ptr()).collect();
+        Self {
+            runtime,
+            ring,
+            mixed,
+            in_width,
+            in_active,
+            out_width: out_width.max(1),
+            out_active,
+            scratch_in,
+            scratch_out,
+            in_ptrs,
+            out_ptrs,
+        }
+    }
+
+    /// Renders one interleaved output callback of any supported sample type.
+    pub(super) fn render_framed<T: SizedSample + FromSample<f32>>(
+        &mut self,
+        data: &mut [T],
+        render_time: Instant,
+        playback_delay: Option<Duration>,
+        rate: f64,
+    ) {
         let ow = self.out_width.max(1);
         let total = data.len() / ow;
         let callback_time = self.mixed.as_mut().map(|reader| {
             reader.observe_render_period(total);
-            let stamp = info.timestamp();
-            if let Some(delay) = stamp.playback.duration_since(&stamp.callback) {
+            if let Some(delay) = playback_delay {
                 reader.timing.set_output(delay);
             }
-            Instant::now()
+            render_time
         });
         data.fill(T::EQUILIBRIUM);
         if let Some(r) = self.ring.as_mut() {
@@ -164,7 +209,12 @@ where
 fn build_output(dev: &cpal::Device, conf: &cpal::StreamConfig, fmt: SampleFormat, cb: OutCb, failed: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
     fn go<T: SizedSample + FromSample<f32>>(dev: &cpal::Device, conf: &cpal::StreamConfig, mut cb: OutCb, failed: Arc<AtomicBool>) -> Result<cpal::Stream, cpal::BuildStreamError> {
         let rate = conf.sample_rate.0 as f64;
-        dev.build_output_stream::<T, _, _>(conf, move |data, info| cb.render(data, info, rate), move |_| failed.store(true, Ordering::Relaxed), None)
+        dev.build_output_stream::<T, _, _>(conf, move |data, info| {
+            rt::enter_audio_thread();
+            let stamp = info.timestamp();
+            let delay = stamp.playback.duration_since(&stamp.callback);
+            cb.render_framed(data, Instant::now(), delay, rate);
+        }, move |_| failed.store(true, Ordering::Relaxed), None)
     }
     match fmt {
         SampleFormat::F32 => go::<f32>(dev, conf, cb, failed),
@@ -181,13 +231,41 @@ pub(super) enum InputSink {
     Mixed(bridge::Writer, Vec<u32>, Arc<bridge::Timing>),
 }
 
+impl InputSink {
+    pub(super) fn set_latency(&self, delay: Duration) {
+        if let InputSink::Mixed(_, _, timing) = self {
+            timing.set_input(delay);
+        }
+    }
+
+    /// Pushes interleaved input samples from any sample type. No allocation.
+    pub(super) fn push_interleaved<T: SizedSample>(&mut self, data: &[T], width: usize, now: Instant)
+    where
+        f32: FromSample<T>,
+    {
+        if width == 0 {
+            return;
+        }
+        match self {
+            InputSink::Native(prod) => push_input(prod, data, width),
+            InputSink::Mixed(writer, selected, _) => {
+                writer.write(data.len() / width, now, |frame, ch| {
+                    data[frame * width + selected[ch] as usize].to_sample::<f32>()
+                });
+            }
+        }
+    }
+}
+
 fn build_input(dev: &cpal::Device, conf: &cpal::StreamConfig, fmt: SampleFormat, sink: InputSink, failed: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
     fn go<T: SizedSample>(dev: &cpal::Device, conf: &cpal::StreamConfig, mut sink: InputSink, failed: Arc<AtomicBool>) -> Result<cpal::Stream, cpal::BuildStreamError>
     where
         f32: FromSample<T>,
     {
         let width = conf.channels as usize;
-        dev.build_input_stream::<T, _, _>(conf, move |data, info| match &mut sink {
+        dev.build_input_stream::<T, _, _>(conf, move |data, info| {
+            rt::enter_audio_thread();
+            match &mut sink {
             InputSink::Native(prod) => push_input(prod, data, width),
             InputSink::Mixed(writer, selected, timing) => {
                 let now = Instant::now();
@@ -196,6 +274,7 @@ fn build_input(dev: &cpal::Device, conf: &cpal::StreamConfig, fmt: SampleFormat,
                     timing.set_input(delay);
                 }
                 writer.write(data.len() / width, now, |frame, ch| data[frame * width + selected[ch] as usize].to_sample::<f32>());
+            }
             }
         }, move |_| failed.store(true, Ordering::Relaxed), None)
     }
@@ -208,22 +287,48 @@ fn build_input(dev: &cpal::Device, conf: &cpal::StreamConfig, fmt: SampleFormat,
     }.map_err(|e| e.to_string())
 }
 
+pub(super) enum WasapiStream {
+    Cpal(cpal::Stream),
+    Low(ll::LlStream),
+}
+
+impl WasapiStream {
+    pub(super) fn play(&self) -> Result<(), String> {
+        match self {
+            WasapiStream::Cpal(s) => s.play().map_err(|e| e.to_string()),
+            WasapiStream::Low(s) => s.play(),
+        }
+    }
+}
+
 pub struct CpalDevice {
-    out_stream: cpal::Stream,
-    in_stream: Option<cpal::Stream>,
+    out_stream: WasapiStream,
+    in_stream: Option<WasapiStream>,
     timing: Option<Arc<bridge::Timing>>,
     failed: Arc<AtomicBool>,
 }
 
+enum OutKind {
+    Cpal { dev: cpal::Device, conf: cpal::StreamConfig, fmt: SampleFormat },
+    Low(Option<ll::OutputPlan>),
+}
+
 pub(super) struct OutputSetup {
-    dev: cpal::Device,
-    conf: cpal::StreamConfig,
-    fmt: SampleFormat,
+    kind: OutKind,
     pub info: DeviceInfo,
 }
 
 impl OutputSetup {
-    pub fn probe(cfg: &AudioConfig, capture_rate: Option<f64>) -> Result<Self, String> {
+    pub(super) fn probe_with(cfg: &AudioConfig, capture_rate: Option<f64>, allow_ll: bool) -> Result<Self, String> {
+        if allow_ll {
+            if let Ok(ll::OutputProbe { plan, info }) = ll::probe_output(cfg, capture_rate.is_some()) {
+                return Ok(Self { kind: OutKind::Low(Some(plan)), info });
+            }
+        }
+        Self::probe_cpal(cfg, capture_rate)
+    }
+
+    fn probe_cpal(cfg: &AudioConfig, capture_rate: Option<f64>) -> Result<Self, String> {
         let mixed = capture_rate.is_some();
         let out_dev = find(false, &cfg.device, mixed).ok_or_else(|| format!("Windows audio output '{}' is unavailable.", cfg.device))?;
         let name = out_dev.name().unwrap_or_else(|_| "Output".into());
@@ -265,41 +370,69 @@ impl OutputSetup {
             rates, blocks, in_latency: block as u32, out_latency: block as u32,
             ..Default::default()
         };
-        Ok(Self { dev: out_dev, conf, fmt, info })
+        Ok(Self {
+            kind: OutKind::Cpal { dev: out_dev, conf, fmt },
+            info,
+        })
     }
 
-    pub fn build(&self, runtime: Arc<Mutex<AudioRuntime>>, ring: Option<rtrb::Consumer<f32>>,
-                 mixed: Option<bridge::Reader>, failed: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
+    pub fn build(&mut self, runtime: Arc<Mutex<AudioRuntime>>, ring: Option<rtrb::Consumer<f32>>,
+                 mixed: Option<bridge::Reader>, failed: Arc<AtomicBool>) -> Result<WasapiStream, String> {
         let info = &self.info;
-        let mut scratch_in = vec![vec![0f32; SCRATCH]; info.active_ins.len()];
-        let mut scratch_out = vec![vec![0f32; SCRATCH]; info.active_outs.len()];
-        let cb = OutCb {
-            runtime, ring, mixed,
-            in_width: info.in_names.len(),
-            in_active: info.active_ins.iter().map(|&c| c as usize).collect(),
-            out_width: self.conf.channels as usize,
-            out_active: info.active_outs.iter().map(|&c| c as usize).collect(),
-            in_ptrs: scratch_in.iter_mut().map(|b| b.as_ptr()).collect(),
-            out_ptrs: scratch_out.iter_mut().map(|b| b.as_mut_ptr()).collect(),
-            scratch_in, scratch_out,
-        };
-        build_output(&self.dev, &self.conf, self.fmt, cb, failed).map_err(|e| format!("{}: {e}", info.name))
+        match &mut self.kind {
+            OutKind::Low(plan) => {
+                let plan = plan.take().ok_or_else(|| "The low-latency output was already started.".to_string())?;
+                let channels = plan.channels();
+                let in_w = info.in_names.len();
+                let active_in = info.active_ins.clone();
+                let active_out = info.active_outs.clone();
+                let cb = OutCb::new(runtime, ring, mixed, in_w, active_in, channels, active_out);
+                ll::start_output(plan, cb, failed).map(WasapiStream::Low)
+            }
+            OutKind::Cpal { dev, conf, fmt } => {
+                let cb = OutCb::new(
+                    runtime, ring, mixed,
+                    info.in_names.len(), info.active_ins.clone(),
+                    conf.channels as usize, info.active_outs.clone(),
+                );
+                build_output(dev, conf, *fmt, cb, failed).map(WasapiStream::Cpal)
+            }
+        }
     }
 }
 
 pub(super) struct InputSetup {
-    dev: cpal::Device,
-    config: cpal::SupportedStreamConfig,
     pub name: String,
     pub active: Vec<u32>,
+    kind: InKind,
+    rate: f64,
+    channels: usize,
+    latency: Option<u32>,
+}
+
+enum InKind {
+    Cpal { dev: cpal::Device, config: cpal::SupportedStreamConfig },
+    Low(Option<ll::InputPlan>),
 }
 
 impl InputSetup {
     /// Finds the chosen input device and a stream format that works. If the device can't run at
     /// the output's rate, its own default format is used; the audio bridge converts between rates.
-    pub fn probe(cfg: &AudioConfig, rate: u32, exact: bool) -> Result<Option<Self>, String> {
+    pub(super) fn probe_with(cfg: &AudioConfig, rate: u32, exact: bool, allow_ll: bool) -> Result<Option<Self>, String> {
         if cfg.input_device == NO_INPUT {
             return Ok(None);
+        }
+        if allow_ll {
+            if let Ok(ll::InputProbe { plan, info }) = ll::probe_input(cfg, exact) {
+                return Ok(Some(Self {
+                    name: info.name,
+                    active: info.active,
+                    kind: InKind::Low(Some(plan)),
+                    rate: info.rate,
+                    channels: info.channels,
+                    latency: Some(info.latency_samples),
+                }));
+            }
         }
         let dev = find(true, &cfg.input_device, exact).ok_or_else(|| format!("Windows audio input '{}' is unavailable.", cfg.input_device))?;
         let name = dev.name().unwrap_or_else(|_| "Windows audio input".into());
@@ -307,38 +440,70 @@ impl InputSetup {
             .or_else(|| dev.default_input_config().ok())
             .ok_or_else(|| format!("Could not open the input format for {name}."))?;
         let active = pick_channels(&cfg.input_channels, config.channels() as usize);
-        Ok(Some(Self { dev, config, name, active }))
+        let rate = config.sample_rate().0 as f64;
+        let channels = config.channels() as usize;
+        Ok(Some(Self {
+            name,
+            active,
+            kind: InKind::Cpal { dev, config },
+            rate,
+            channels,
+            latency: None,
+        }))
     }
 
     pub fn rate(&self) -> f64 {
-        self.config.sample_rate().0 as f64
+        self.rate
     }
 
     pub fn names(&self) -> Vec<String> {
-        (1..=self.config.channels()).map(|i| format!("Input {i}")).collect()
+        (1..=self.channels).map(|i| format!("Input {i}")).collect()
     }
 
-    pub fn build(&self, sink: InputSink, failed: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
-        build_input(&self.dev, &self.config.config(), self.config.sample_format(), sink, failed)
-            .map_err(|e| format!("{}: {e}", self.name))
+    pub fn latency_samples(&self) -> Option<u32> {
+        self.latency
+    }
+
+    pub fn build(&mut self, sink: InputSink, failed: Arc<AtomicBool>) -> Result<WasapiStream, String> {
+        match &mut self.kind {
+            InKind::Low(plan) => {
+                let plan = plan.take().ok_or_else(|| "The low-latency input was already started.".to_string())?;
+                ll::start_input(plan, sink, failed).map(WasapiStream::Low)
+            }
+            InKind::Cpal { dev, config } => {
+                build_input(dev, &config.config(), config.sample_format(), sink, failed).map(WasapiStream::Cpal)
+            }
+        }
     }
 }
 
 impl CpalDevice {
     pub fn open(cfg: &AudioConfig, runtime: Arc<Mutex<AudioRuntime>>) -> Result<(CpalDevice, DeviceInfo), String> {
-        let mut output = OutputSetup::probe(cfg, None)?;
+        // Try the low-latency IAudioClient3 path first; if anything in it can't start, fall back
+        // to the original cpal shared-mode streams so the device still works.
+        match Self::open_with(cfg, runtime.clone(), true) {
+            Ok(v) => Ok(v),
+            Err(_) => Self::open_with(cfg, runtime, false),
+        }
+    }
+
+    fn open_with(cfg: &AudioConfig, runtime: Arc<Mutex<AudioRuntime>>, allow_ll: bool) -> Result<(CpalDevice, DeviceInfo), String> {
+        let mut output = OutputSetup::probe_with(cfg, None, allow_ll)?;
         let failed = Arc::new(AtomicBool::new(false));
         let mut in_stream = None;
         let mut ring = None;
         let mut mixed = None;
         let mut timing = None;
-        if let Some(input) = InputSetup::probe(cfg, output.info.sample_rate as u32, true)? {
+        if let Some(mut input) = InputSetup::probe_with(cfg, output.info.sample_rate as u32, true, allow_ll)? {
             output.info.in_names = input.names();
+            output.info.active_ins = input.active.clone();
+            if let Some(lat) = input.latency_samples() {
+                output.info.in_latency = lat;
+            }
             if !input.active.is_empty() {
                 if same_rate(input.rate(), output.info.sample_rate) {
                     let (tx, rx) = rtrb::RingBuffer::new(output.info.in_names.len() * SCRATCH * 4);
                     let stream = input.build(InputSink::Native(tx), failed.clone())?;
-                    output.info.active_ins = input.active;
                     in_stream = Some(stream);
                     ring = Some(rx);
                 } else {
@@ -346,7 +511,6 @@ impl CpalDevice {
                     let t = bridge::Timing::new(input.rate(), 0, output.info.sample_rate, output.info.out_latency);
                     let (writer, reader) = bridge::connect(input.active.len(), output.info.sample_rate, output.info.block.max(SCRATCH), t.clone());
                     let stream = input.build(InputSink::Mixed(writer, input.active.clone(), t.clone()), failed.clone())?;
-                    output.info.active_ins = input.active;
                     output.info.mixed = Some(t.clone());
                     in_stream = Some(stream);
                     mixed = Some(reader);
@@ -367,9 +531,9 @@ impl CpalDevice {
 
     pub fn start(&mut self) -> Result<(), String> {
         if let Some(s) = &self.in_stream {
-            s.play().map_err(|e| e.to_string())?;
+            s.play()?;
         }
-        self.out_stream.play().map_err(|e| e.to_string())
+        self.out_stream.play()
     }
 
     /// True once after the stream reports an error, so a restart is asked for only once per failure.

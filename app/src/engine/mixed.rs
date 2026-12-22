@@ -1,27 +1,35 @@
 use super::asio::{AsioDevice, Use};
 use super::bridge::{self, Timing};
-use super::wasapi::{InputSetup, InputSink, OutputSetup};
+use super::wasapi::{InputSetup, InputSink, OutputSetup, WasapiStream};
 use super::{AudioRuntime, DeviceInfo};
 use crate::settings::AudioConfig;
-use cpal::traits::StreamTrait;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub struct MixedDevice {
     pub asio: AsioDevice,
-    windows: Option<cpal::Stream>,
+    windows: Option<WasapiStream>,
     failed: Arc<AtomicBool>,
     asio_input: bool,
 }
 
 impl MixedDevice {
     pub fn open(cfg: &AudioConfig, hwnd: isize, runtime: Arc<Mutex<AudioRuntime>>) -> Result<(Self, DeviceInfo), String> {
+        // The Windows side uses the low-latency IAudioClient3 stream when possible; if it can't
+        // start, retry the whole mixed route with cpal's shared-mode fallback.
+        match Self::open_with(cfg, hwnd, runtime.clone(), true) {
+            Ok(v) => Ok(v),
+            Err(_) => Self::open_with(cfg, hwnd, runtime, false),
+        }
+    }
+
+    fn open_with(cfg: &AudioConfig, hwnd: isize, runtime: Arc<Mutex<AudioRuntime>>, allow_ll: bool) -> Result<(Self, DeviceInfo), String> {
         let asio_input = cfg.input_asio();
         let usage = if asio_input { Use::Capture } else { Use::Playback };
         let (mut asio, mut info) = AsioDevice::open(cfg, usage, hwnd, runtime.clone())?;
         let failed = Arc::new(AtomicBool::new(false));
         let windows = if asio_input {
-            let mut output = OutputSetup::probe(cfg, Some(info.sample_rate))?;
+            let mut output = OutputSetup::probe_with(cfg, Some(info.sample_rate), allow_ll)?;
             let timing = Timing::new(
                 info.sample_rate,
                 if info.active_ins.is_empty() { 0 } else { info.in_latency },
@@ -36,11 +44,13 @@ impl MixedDevice {
             output.info.backend = "ASIO → WASAPI".into();
             output.info.rates = info.rates;
             output.info.blocks = info.blocks;
+            output.info.preferred_block = info.preferred_block;
+            output.info.low_latency_buffer = info.low_latency_buffer;
             output.info.mixed = Some(timing);
             info = output.info;
             Some(stream)
         } else {
-            let input = InputSetup::probe(cfg, info.sample_rate as u32, true)?;
+            let mut input = InputSetup::probe_with(cfg, info.sample_rate as u32, true, allow_ll)?;
             let rate = input.as_ref().map_or(info.sample_rate, |i| i.rate());
             info.active_ins = input.as_ref().map_or_else(Vec::new, |i| i.active.clone());
             info.in_names = input.as_ref().map_or_else(Vec::new, |i| i.names());
@@ -50,7 +60,7 @@ impl MixedDevice {
             info.name = format!("{} → {}", input.as_ref().map_or("No input", |i| i.name.as_str()), info.name);
             info.backend = "WASAPI → ASIO".into();
             info.mixed = Some(timing.clone());
-            match input {
+            match input.as_mut() {
                 Some(i) if !i.active.is_empty() => Some(i.build(InputSink::Mixed(writer, i.active.clone(), timing), failed.clone())?),
                 _ => None,
             }
@@ -63,7 +73,7 @@ impl MixedDevice {
             self.asio.start()?;
         }
         if let Some(s) = &self.windows {
-            s.play().map_err(|e| e.to_string())?;
+            s.play()?;
         }
         if !self.asio_input {
             self.asio.start()?;

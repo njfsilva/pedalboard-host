@@ -3,6 +3,7 @@
 //! with no extra buffering, so the latency is exactly the driver's buffer size.
 
 use super::{bridge, AudioRuntime, DeviceInfo};
+use super::rt;
 use crate::settings::AudioConfig;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -129,6 +130,28 @@ pub fn reset_requested() -> bool {
     RESET.swap(false, Ordering::Relaxed)
 }
 
+/// Chooses the ASIO buffer size. An explicit supported choice is honored; otherwise a
+/// driver-preferred buffer is halved (to the largest supported size at or below half, but not
+/// below 64 samples) so the default path cuts buffer latency in half without going below a
+/// safe floor. Returns (block, auto_reduced, preferred).
+fn choose_block(requested: u32, bmin: i32, bpref: i32, blocks: &[u32]) -> (usize, bool, u32) {
+    let preferred = bpref.max(1) as u32;
+    if requested > 0 {
+        if blocks.contains(&requested) {
+            return (requested as usize, false, preferred);
+        }
+        return (preferred as usize, false, preferred);
+    }
+    let floor = (bmin.max(1) as u32).max(64);
+    let half = preferred / 2;
+    if let Some(&b) = blocks.iter().filter(|&&b| b >= floor && b <= half).max() {
+        if b < preferred {
+            return (b as usize, true, preferred);
+        }
+    }
+    (preferred as usize, false, preferred)
+}
+
 /// ASIO sample type for 32-bit float, little endian.
 const ASIO_FLOAT32_LSB: i32 = 19;
 
@@ -203,6 +226,7 @@ extern "C" fn buffer_switch(index: i32, _direct: i32) {
     if p.is_null() {
         return;
     }
+    rt::enter_audio_thread();
     let st = unsafe { &mut *p };
     let half = (index & 1) as usize;
     let n = st.block;
@@ -445,7 +469,7 @@ impl AsioDevice {
                 blocks.push(bpref as u32);
                 blocks.sort();
             }
-            let block = if cfg.buffer_size > 0 && blocks.contains(&cfg.buffer_size) { cfg.buffer_size } else { bpref as u32 } as usize;
+            let (block, low_latency_buffer, preferred_block) = choose_block(cfg.buffer_size, bmin, bpref, &blocks);
             let chan_name = |input: bool, ch: i32| {
                 let mut ci = ChannelInfo { channel: ch, is_input: input as i32, is_active: 0, group: 0, sample_type: 0, name: [0; 32] };
                 (vt.get_channel_info)(dev.driver, &mut ci);
@@ -478,6 +502,9 @@ impl AsioDevice {
             let out_types: Vec<i32> = hw_outs.iter().map(|&c| chan_name(false, c as i32).1).collect();
             let mut scratch_in: Vec<Vec<f32>> = vec![vec![0.0; block]; hw_ins.len()];
             let mut scratch_out: Vec<Vec<f32>> = vec![vec![0.0; block]; hw_outs.len()];
+            for b in scratch_in.iter().chain(scratch_out.iter()) {
+                rt::lock_slice(b);
+            }
             let in_ptrs = scratch_in.iter_mut().map(|b| b.as_ptr()).collect();
             let out_ptrs = scratch_out.iter_mut().map(|b| b.as_mut_ptr()).collect();
             if (vt.create_buffers)(dev.driver, bufs.as_mut_ptr(), bufs.len() as i32, block as i32, &CALLBACKS) != 0 {
@@ -513,6 +540,8 @@ impl AsioDevice {
                 blocks,
                 in_latency: il.max(0) as u32,
                 out_latency: ol.max(0) as u32,
+                preferred_block,
+                low_latency_buffer,
                 mixed: None,
             };
             Ok((dev, info))
@@ -526,6 +555,9 @@ impl AsioDevice {
     pub fn render_from(&mut self, reader: bridge::Reader, channels: usize) {
         let st = self.state.as_mut().unwrap();
         st.scratch_in = vec![vec![0.0; st.block]; channels];
+        for b in &st.scratch_in {
+            rt::lock_slice(b);
+        }
         st.in_ptrs = st.scratch_in.iter().map(|ch| ch.as_ptr()).collect();
         st.route = CallbackRoute::Playback(reader);
     }
@@ -617,6 +649,58 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the MOTU M Series ASIO driver (or set LIVE_ASIO_DRIVER)"]
+    fn live_asio_default_uses_the_low_latency_block_and_runs_silence() {
+        let name = std::env::var("LIVE_ASIO_DRIVER").unwrap_or_else(|_| "MOTU M Series".into());
+        if !list_drivers().iter().any(|(n, _)| n == &name) {
+            return;
+        }
+        let mut cfg = AudioConfig::default();
+        cfg.set_systems(true, true);
+        cfg.device = name.clone();
+        cfg.sample_rate = 48000.0;
+        cfg.buffer_size = 0;
+        let mut engine = Engine::new();
+        let info = engine.open(&cfg, 0).expect("open ASIO driver");
+        eprintln!(
+            "ASIO {name}: {} Hz, block {}, driver preferred {}, low-latency={}, reported in/out {} / {} samples",
+            info.sample_rate, info.block, info.preferred_block, info.low_latency_buffer, info.in_latency, info.out_latency
+        );
+        assert!(info.block > 0 && info.preferred_block >= info.block as u32);
+        engine.start().expect("start ASIO driver");
+        let before = engine.shared.callbacks.load(Ordering::Relaxed);
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while Instant::now() < deadline && engine.shared.callbacks.load(Ordering::Relaxed) < before + 20 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let got = engine.shared.callbacks.load(Ordering::Relaxed);
+        engine.close();
+        assert!(got >= before + 20, "only {} ASIO callbacks arrived", got - before);
+        // Reopening with an explicit buffer keeps that exact choice.
+        cfg.buffer_size = 512;
+        let info = engine.open(&cfg, 0).expect("reopen ASIO explicitly");
+        assert_eq!(info.block, 512);
+        assert!(!info.low_latency_buffer);
+        engine.close();
+    }
+
+    #[test]
+    fn low_latency_default_halves_the_asio_buffer_and_explicit_choices_are_kept() {
+        let blocks = [64, 128, 256, 512, 1024];
+        // Default (0): largest supported block at or below half the 512 driver preferred buffer.
+        assert_eq!(choose_block(0, 64, 512, &blocks), (256, true, 512));
+        assert_eq!(choose_block(0, 64, 1024, &blocks), (512, true, 1024));
+        // Never drops below the 64-sample floor.
+        assert_eq!(choose_block(0, 32, 64, &[32, 64]), (64, false, 64));
+        assert_eq!(choose_block(0, 32, 128, &[32, 64, 128]), (64, true, 128));
+        // An explicit buffer is never treated as an automatic reduction, even below preferred.
+        assert_eq!(choose_block(128, 64, 512, &blocks), (128, false, 512));
+        assert_eq!(choose_block(999, 64, 512, &blocks), (512, false, 512));
+        // A non-power-of-two driver grid still halves at or below the target.
+        assert_eq!(choose_block(0, 96, 960, &[96, 192, 288, 480, 960]), (480, true, 960));
+    }
+
+    #[test]
     fn driver_messages_are_answered_like_the_original() {
         let msg = |sel: i32, val: i32| asio_message(sel, val, null_mut(), null_mut());
         RESET.store(false, Ordering::Relaxed);
@@ -702,8 +786,9 @@ mod tests {
         let t = Instant::now();
         let timing = Timing::new(48000.0, 0, 48000.0, 0);
         let (mut writer, reader) = bridge::connect(1, 48000.0, block, timing);
-        for k in 0..20 {
-            writer.write(block, t + Duration::from_millis(k), |_, _| 0.25);
+        // Keep the capture side fed at the same 48 kHz clock while the ASIO side renders.
+        for i in 0..24 {
+            writer.write(block, t + Duration::from_millis(i * 2), |_, _| 0.25);
         }
         let engine = loopback_engine(block);
         let mut output = vec![-1.0f32; block];
@@ -714,7 +799,8 @@ mod tests {
         st.route = CallbackRoute::Playback(reader);
         // The graph has no hardware input on this route, so the bridge feeds its scratch input.
         // Run past the bridge's 2 ms fade-in before checking that the output is steady.
-        for i in 0..10 {
+        for i in 0..12 {
+            writer.write(block, t + Duration::from_millis(48 + i * 2), |_, _| 0.25);
             unsafe { process_block(&mut st, 0, block, Some(t + Duration::from_millis(25 + i))) };
         }
         assert!(output.iter().all(|&v| v == 0.25), "playback route output was {output:?}");

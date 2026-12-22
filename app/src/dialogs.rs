@@ -642,7 +642,12 @@ impl App {
                             d.input_ms, d.bridge_ms, self.latency.plugin_ms, d.output_ms));
                     }
                 } else {
-                    ui.label(format!("Running: {} ({}), {} Hz, {} samples per buffer", i.name, i.backend, i.sample_rate, i.block));
+                    let auto_note = if i.low_latency_buffer && i.preferred_block as usize > i.block {
+                        format!(" (low-latency default; device prefers {})", i.preferred_block)
+                    } else {
+                        String::new()
+                    };
+                    ui.label(format!("Running: {} ({}), {} Hz, {} samples per buffer{}", i.name, i.backend, i.sample_rate, i.block, auto_note));
                     ui.label(format!(
                         "Latency reported by the device: input {:.1} ms, output {:.1} ms; round trip about {:.1} ms",
                         ms(i.in_latency as f64), ms(i.out_latency as f64), ms(i.round_trip_samples() as f64)

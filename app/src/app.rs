@@ -202,6 +202,9 @@ pub struct App {
     pub tray: Option<crate::tray::Tray>,
     pub tray_hide: u8,
     restarts: Restarts,
+    /// Reopen at the driver's preferred buffer after a sustained overload instead of the low-latency default.
+    safe_buffer: bool,
+    high_load_since: Option<Instant>,
     /// Drops waiting for their new plugin files to be examined.
     drops: Vec<file_drop::PendingDrop>,
     /// The patch file a drop on the main window opens once any unsaved changes are dealt with.
@@ -309,6 +312,8 @@ impl App {
             tray: None,
             tray_hide: 0,
             restarts: Restarts::default(),
+            safe_buffer: false,
+            high_load_since: None,
             drops: Vec::new(),
             dropped_patch: None,
         };
@@ -380,9 +385,33 @@ impl App {
             };
             self.latency_text = format!("Latency: {:.2} ms", self.latency.total_ms());
             self.next_latency_refresh = now + LATENCY_REFRESH;
+            self.check_overload(now);
         }
         if !self.engine.running {
             self.egui_ctx.request_repaint_after(self.next_latency_refresh - now);
+        }
+    }
+
+    /// If the low-latency default buffer keeps the callback above 75% busy, reopen once at
+    /// the device's preferred buffer size rather than let dropouts continue.
+    fn check_overload(&mut self, now: Instant) {
+        if !self.engine.running || self.safe_buffer {
+            self.high_load_since = None;
+            return;
+        }
+        let low = self.engine.info.as_ref().is_some_and(|i| i.low_latency_buffer && i.preferred_block > 0);
+        if low && self.engine.cpu() > 0.75 {
+            let since = *self.high_load_since.get_or_insert(now);
+            if now.duration_since(since) >= Duration::from_secs(2) {
+                self.safe_buffer = true;
+                self.high_load_since = None;
+                self.log("The audio callback is overloaded with the reduced buffer; reopening at the device's preferred buffer size.".into());
+                if let Err(e) = self.start_device() {
+                    self.message("Audio Device Error", &e);
+                }
+            }
+        } else {
+            self.high_load_since = None;
         }
     }
 
@@ -390,12 +419,20 @@ impl App {
     pub fn open_device(&mut self) -> Result<(), String> {
         // Opened by hand (or by a patch file): automatic restarts may start over.
         self.restarts = Restarts::default();
+        self.safe_buffer = false;
+        self.high_load_since = None;
         self.start_device()
     }
 
     fn start_device(&mut self) -> Result<(), String> {
         let _stage = watchdog::enter(Stage::AudioDevice);
-        let r = self.engine.open(&self.settings.audio, self.hwnd);
+        let mut cfg = self.settings.audio.clone();
+        if self.safe_buffer && cfg.buffer_size == 0 {
+            if let Some(preferred) = self.engine.info.as_ref().map(|i| i.preferred_block).filter(|&b| b > 0) {
+                cfg.buffer_size = preferred;
+            }
+        }
+        let r = self.engine.open(&cfg, self.hwnd);
         self.graph.set_device_channels(self.engine.active_ins(), self.engine.active_outs());
         // Nothing is running now, so every processor can be prepared for the new rate and size.
         unsafe { self.graph.prepare_all(self.engine.sample_rate(), self.engine.block()) };

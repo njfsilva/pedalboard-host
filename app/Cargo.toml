@@ -33,6 +33,20 @@ parking_lot = "=0.12.3"
 parking_lot_core = "=0.9.10"
 libloading = "=0.8.6"
 arboard = { version = "=3.4.1", default-features = false }
+# Same `windows` version and features cpal already links, so the low-latency WASAPI path adds no new DLLs.
+windows = { version = "0.54.0", features = [
+    "Win32_Media_Audio",
+    "Win32_Foundation",
+    "Win32_Devices_Properties",
+    "Win32_Media_KernelStreaming",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_System_SystemServices",
+    "Win32_System_Variant",
+    "Win32_Media_Multimedia",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_Com",

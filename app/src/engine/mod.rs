@@ -9,7 +9,10 @@ pub mod asio;
 pub mod bridge;
 pub mod latency;
 mod mixed;
+mod rt;
 pub mod wasapi;
+#[cfg(windows)]
+mod wasapi_ll;
 
 use crate::settings::AudioConfig;
 use std::cell::{Cell, UnsafeCell};
@@ -397,7 +400,7 @@ impl Plan {
             .iter()
             .filter_map(|m| step_of.get(&m.node).map(|&s| (s, osc_hash(&m.address), m.param, m.index)))
             .collect();
-        Box::new(Plan {
+        let plan = Box::new(Plan {
             steps,
             pool,
             max_block,
@@ -407,7 +410,10 @@ impl Plan {
             osc,
             scratch: Vec::with_capacity(MIDI_CAP),
             midi_out: vec![MidiEvent::default(); MIDI_OUT_CAP],
-        })
+        });
+        // Keep the audio-thread buffers resident so a page fault can't miss a callback deadline.
+        crate::engine::rt::lock_slice(&plan.pool);
+        plan
     }
 
     #[inline]
@@ -724,6 +730,10 @@ pub struct DeviceInfo {
     pub blocks: Vec<u32>,
     pub in_latency: u32,
     pub out_latency: u32,
+    /// Driver-preferred buffer when `low_latency_buffer` is true; used to back off on overload.
+    pub preferred_block: u32,
+    /// The buffer is smaller than the driver/Windows default to reduce latency.
+    pub low_latency_buffer: bool,
     pub mixed: Option<Arc<bridge::Timing>>,
 }
 
@@ -751,6 +761,8 @@ pub struct Engine {
     pub device: Option<Device>,
     pub info: Option<DeviceInfo>,
     pub running: bool,
+    /// Newest plan that didn't fit in the lock-free handoff queue yet; flushed by the UI.
+    pending_plan: Option<Box<Plan>>,
 }
 
 impl Engine {
@@ -791,6 +803,7 @@ impl Engine {
             device: None,
             info: None,
             running: false,
+            pending_plan: None,
         }
     }
 
@@ -893,11 +906,11 @@ impl Engine {
 
     pub fn set_plan(&mut self, plan: Box<Plan>) {
         if self.running {
-            if let Err(rtrb::PushError::Full(p)) = self.plan_tx.push(plan) {
-                if let Ok(mut rt) = self.runtime.lock() {
-                    rt.take_new_plans();
-                    rt.plan = p;
-                }
+            // While audio runs, the UI thread never takes the runtime lock: a busy UI frame
+            // must not make the callback's try_lock fail and emit silence.
+            match self.plan_tx.push(plan) {
+                Ok(()) => {}
+                Err(rtrb::PushError::Full(plan)) => self.pending_plan = Some(plan),
             }
         } else if let Ok(mut rt) = self.runtime.lock() {
             rt.take_new_plans();
@@ -909,6 +922,16 @@ impl Engine {
     pub fn collect_garbage(&mut self) {
         while let Ok(p) = self.garbage_rx.pop() {
             drop(p);
+        }
+        if let Some(plan) = self.pending_plan.take() {
+            if self.running {
+                if let Err(rtrb::PushError::Full(plan)) = self.plan_tx.push(plan) {
+                    self.pending_plan = Some(plan);
+                }
+            } else if let Ok(mut rt) = self.runtime.lock() {
+                rt.take_new_plans();
+                rt.plan = plan;
+            }
         }
     }
 }
@@ -1248,6 +1271,38 @@ mod tests {
         engine.stop();
         assert!(!engine.running);
         assert_eq!(engine.shared.cpu.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_full_plan_queue_retains_the_newest_plan_for_the_ui_to_flush() {
+        let make = |gain: f32| {
+            let seen = Arc::new(Seen::default());
+            let cell = probe_cell(2, gain, Vec::new(), &seen);
+            let mut g = GraphDesc::default();
+            g.nodes = vec![
+                nd(NodeCell::new(0, None), StepKind::AudioIn, 0, 0),
+                nd(cell, StepKind::Proc, 1, 1),
+                nd(NodeCell::new(3, None), StepKind::AudioOut, 0, 0),
+            ];
+            g.conns = vec![(0, 0, 2, 0), (2, 0, 3, 0)];
+            (Plan::build(&g, 16, 1, 1), seen)
+        };
+        let mut engine = Engine::new();
+        engine.running = true;
+        for _ in 0..32 {
+            let (p, _) = make(1.0);
+            engine.set_plan(p);
+        }
+        let (p, seen) = make(5.0);
+        engine.set_plan(p);
+        assert!(engine.pending_plan.is_some(), "the 33rd plan should wait for queue space");
+        let out = render(&engine, &[vec![0.5; 8]], 1, 8);
+        assert!(out[0].iter().all(|&v| (v - 0.5).abs() < 1e-6), "queued plan ran");
+        engine.collect_garbage();
+        assert!(engine.pending_plan.is_none(), "the pending plan moved into the queue");
+        let out = render(&engine, &[vec![0.5; 8]], 1, 8);
+        assert!(out[0].iter().all(|&v| (v - 2.5).abs() < 1e-6), "latest plan ran");
+        assert!(seen.calls.load(Ordering::Relaxed) > 0);
     }
 
     struct QuietProc {

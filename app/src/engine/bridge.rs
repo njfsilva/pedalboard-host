@@ -196,16 +196,24 @@ impl Reader {
             return;
         }
         let needed = self.observe_render_period(n);
-        // Keep a full endpoint period for scheduling jitter. A short render call
-        // must not shrink the reserve and cause a jump over healthy queued audio.
-        let reserve = self.render_period.max(self.capture_period).max((self.timing.input_rate * 0.003) as usize)
-            + self.capture_period / 2 + 2;
+        // Queue target = this callback's needed frames + one capture period + jitter margin.
+        // `needed` already covers the render callback itself, so adding render_period to the
+        // reserve would double-count it (badly so when ASIO capture is much shorter than a
+        // 10 ms shared-mode render period).
+        // The jitter margin is 1.5 ms at 3 ms periods, capped at 3 ms for 10 ms endpoints,
+        // and never below 1 ms so very small ASIO buffers still have scheduling headroom.
+        let floor = ((self.timing.input_rate * 0.001) as usize).max(1);
+        let cap = ((self.timing.input_rate * 0.003) as usize).max(floor);
+        let jitter = (self.capture_period / 2).min(cap).max(floor);
+        let reserve = self.capture_period + jitter + 2;
         let prime = (self.render_period + reserve).min(self.capacity / 2);
         // Skip only at a known capture loss or a backlog several periods deep.
         // Keep the lookahead frame until then so the interpolator never splices across a loss.
         let mut skip = self.resume_at.load(Acquire).saturating_sub(self.consumed).min(available as u64) as usize;
         let backlog_limit = (prime * 3).max((self.timing.input_rate * 0.080) as usize).min(self.capacity * 3 / 4);
-        if available >= backlog_limit || !self.primed && available > prime + self.render_period.max(self.capture_period) {
+        // Start from the newest `prime` frames instead of playing stale backlog. Once primed,
+        // only a known capture loss or a backlog several periods deep is skipped.
+        if available >= backlog_limit || !self.primed && available > prime {
             skip = skip.max(available - prime);
         }
         if skip > 0 {
@@ -291,16 +299,31 @@ mod tests {
         }
         let mut dst = vec![vec![0.0; 32]; 2];
         rx.read(&mut dst, 32, t + Duration::from_millis(5));
-        for f in 0..32 {
+        // The bridge trimmed the startup backlog to its low-latency prime, then fades in over
+        // 2 ms (48 output frames). Undo the fade to check that the interpolated source is a
+        // continuous ramp at the 2:1 rate ratio with the two channels 1000 apart.
+        let mut previous: Option<f32> = None;
+        for f in 0..31 {
             let gain = (f + 1) as f32 / 48.0;
-            assert!((dst[0][f] - gain * 2.0 * f as f32).abs() < 0.01);
-            assert!((dst[1][f] - dst[0][f] - gain * 1000.0).abs() < 0.001);
+            let left = dst[0][f] / gain;
+            let right = dst[1][f] / gain;
+            assert!((right - left - 1000.0).abs() < 0.05, "channel separation broke at {f}");
+            if let Some(prev) = previous {
+                assert!((left - prev - 2.0).abs() < 0.05, "ramp step changed at {f}: {prev} -> {left}");
+            }
+            previous = Some(left);
         }
         let delay = timing.delay();
-        assert_eq!((delay.input_ms, delay.bridge_ms, delay.output_ms), (2.0, 5.0, 3.0));
-        assert_eq!(LatencyReading { plugin_ms: 1.0, devices: Some(delay) }.total_ms(), 11.0);
+        assert_eq!((delay.input_ms, delay.output_ms), (2.0, 3.0));
+        // The measured wait is for the actual frame rendered, so it is below the 5 ms lead.
+        assert!(delay.bridge_ms > 0.0 && delay.bridge_ms < 5.0, "bridge wait was {}", delay.bridge_ms);
+        assert_eq!(
+            LatencyReading { plugin_ms: 1.0, devices: Some(delay) }.total_ms(),
+            delay.input_ms + delay.bridge_ms + delay.output_ms + 1.0
+        );
+        let first_wait = delay.bridge_ms;
         rx.read(&mut dst, 32, t + Duration::from_micros(6333));
-        assert!((timing.delay().bridge_ms - 5.0).abs() < 0.002);
+        assert!((timing.delay().bridge_ms - first_wait).abs() < 0.002);
     }
 
     #[test]
@@ -324,6 +347,57 @@ mod tests {
             rx.read(&mut dst, 48, t + Duration::from_millis(k));
         }
         assert!(dst.iter().all(|ch| ch[..48].iter().all(|&v| v == 0.25)));
+    }
+
+    #[test]
+    fn low_latency_periods_keep_the_bridge_queue_short_without_starving() {
+        let start = Instant::now();
+        let rate = 48000.0;
+        let block = 144; // 3 ms low-latency shared-mode period
+        let timing = Timing::new(rate, 144, rate, 144);
+        let (mut tx, mut rx) = connect(1, rate, block, timing.clone());
+        let mut dst = vec![vec![0.0; block]];
+        let mut next_input = 0.0f64;
+        for callback in 0..300 {
+            let now = callback as f64 * block as f64 / rate;
+            while next_input <= now {
+                tx.write(block, start + Duration::from_secs_f64(next_input), |_, _| 0.25);
+                next_input += block as f64 / rate;
+            }
+            rx.read(&mut dst, block, start + Duration::from_secs_f64(now));
+            if now > 0.05 {
+                assert!(dst[0].iter().all(|&s| s == 0.25), "gap at {now}s");
+            }
+        }
+        // Render period + capture period + 1.5 ms jitter ≈ 7.5 ms, far below the old ~25 ms.
+        let bridge = timing.delay().bridge_ms;
+        assert!(bridge > 0.0 && bridge < 9.0, "bridge latency was {bridge} ms");
+    }
+
+    #[test]
+    fn short_asio_capture_period_into_a_10ms_render_period_keeps_the_bridge_under_15ms() {
+        let start = Instant::now();
+        let rate = 48000.0;
+        let (packet, block) = (64usize, 480usize); // 1.33 ms ASIO capture -> 10 ms shared render
+        let timing = Timing::new(rate, 64, rate, 480);
+        let (mut tx, mut rx) = connect(1, rate, block, timing.clone());
+        let mut dst = vec![vec![0.0; block]];
+        let mut next_input = 0.0f64;
+        for callback in 0..120 {
+            let now = callback as f64 * block as f64 / rate;
+            while next_input <= now + 1e-9 {
+                tx.write(packet, start + Duration::from_secs_f64(next_input), |_, _| 0.5);
+                next_input += packet as f64 / rate;
+            }
+            rx.read(&mut dst, block, start + Duration::from_secs_f64(now));
+            if now > 0.08 {
+                assert!(dst[0].iter().all(|&s| s == 0.5), "gap at {now}s");
+            }
+        }
+        let bridge = timing.delay().bridge_ms;
+        // One render block (10 ms) + one 64-sample capture period + 1 ms jitter ≈ 12.4 ms,
+        // against roughly 21 ms with the old render-period-in-reserve rule.
+        assert!(bridge > 0.0 && bridge < 15.0, "asymmetric bridge latency was {bridge} ms");
     }
 
     #[test]
