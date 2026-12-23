@@ -732,7 +732,10 @@ These are new in the rebuild and are not taken from the original.
 - **Audio callback:**
   - It never allocates, blocks on a lock or frees memory; an automated test wraps the allocator and checks that a block with MIDI and OSC traffic makes zero allocations on the audio path.
   - While audio runs, the window thread never takes the runtime lock: plans go through the lock-free queue, and a plan that doesn't fit waits on the window side rather than making the callback skip a block.
+  - Device inputs are **not copied into the buffer pool**. The plan numbers them 1..=device input channels and resolves each processor's input pointer straight to the callback's pointer for that block, so built-ins and plugins read the driver/scratch buffer directly (**rebuild-only**, `Plan::run` in `app/src/engine/mod.rs`).
+  - A processor output whose only consumer is one device output renders **directly into the device output buffer** (or the ASIO conversion scratch when an output aliases an input or uses a non-float format). Chained processors still hand off through the preallocated pool (**rebuild-only**, `Plan::build` redirect table). A single processor from input to output therefore does no buffer copies in the host; with ASIO float32 the plugin reads and writes the driver's buffers directly.
   - On the direct ASIO route, 32-bit float inputs are read straight from the driver's buffer and 32-bit float outputs are rendered straight into it, without scratch copies or conversion. Other sample formats convert through preallocated scratch, and an output whose buffer aliases an input uses scratch instead.
+  - The audio thread's MMCSS/time-critical promotion is checked through a one-read thread-local flag on later callbacks instead of taking the thread-local state cell again (**rebuild-only**, `app/src/engine/rt.rs`).
   - A new patch arrives through a lock-free queue as a precompiled plan (processing order, buffer pool, pointer tables).
   - Replaced plans go back to the window thread and are freed there.
   - MIDI produced by each processor is drained into one preallocated buffer shared by the plan, instead of a fresh 4 KB buffer being zeroed for every processor on every block.
@@ -743,7 +746,8 @@ These are new in the rebuild and are not taken from the original.
 - The audio thread applies **MIDI and OSC processor mappings**. The main window dispatches application commands using the mappings in `AppMappings.xml`.
 - **Plugins:**
   - Both VST2 and VST3 load.
-  - Plugin files are scanned in a separate short-lived process, so a crashing plugin can't take the host down. The original scans in its own process instead: it notes in a "RecentlyCrashedPluginsList" file next to its settings any plugin that crashed a scan, and scans those last the next time (plugin list window 0x1400319b0).
+  - The VST3 audio side locks the shared processing queue once per block and no longer clones its `Arc<Shared>` (two atomic refcount operations every block) on the hot path (**rebuild-only**, `app/src/plugins/vst3/processor.rs`).
+  - Plugin files are scanned in a separate short-lived process, so a crashing plugin can't take the host down. The original scans in its own process instead: it notes in a "RecentlyCrashedPluginsList" file next to its settings any plugin that crashed a scan, and scans those last the next time (plugin list window 0x1400319b0). The rebuild polls the scan child every 5 ms instead of 30 ms, so many-plugin scans finish sooner (**rebuild-only**, `app/src/plugins/mod.rs`).
 
 ## Staying responsive: driver restarts, timer precision and plugin windows
 

@@ -639,6 +639,12 @@
     {"name": "looper memory cap", "group": "looper", "value": 120, "unit": "s", "estimated": true},
     {"name": "ignore plugin pin names default", "group": "settings", "value": false, "source": "checkbox ignorePinNamesButton constructor 0x140081dc0, property IgnorePinNames read 0x140073e0b and 0x140073e6f"},
     {"name": "pin names when IgnorePinNames is on", "group": "ui", "value": "Input N / Output N", "source": "function 0x140073d10"},
-    {"name": "pin names when IgnorePinNames is off", "group": "ui", "value": "AudioProcessor getInputChannelName (vtable slot 0x30) / getOutputChannelName (slot 0x38)", "source": "function 0x140073d10"}
+    {"name": "pin names when IgnorePinNames is off", "group": "ui", "value": "AudioProcessor getInputChannelName (vtable slot 0x30) / getOutputChannelName (slot 0x38)", "source": "function 0x140073d10"},
+    {"name": "device input copied into the buffer pool each block", "group": "audio latency", "value": false, "estimated": true, "source": "rebuild-only: app/src/engine/mod.rs Plan::run resolves device inputs 1..=dev_channels directly to the callback pointers"},
+    {"name": "processor output whose only consumer is one device output renders directly into the device buffer", "group": "audio latency", "value": true, "estimated": true, "source": "rebuild-only: app/src/engine/mod.rs Plan::build redirect table"},
+    {"name": "host buffer copies for one processor from input to output with ASIO float32", "group": "audio latency", "value": 0, "estimated": true, "source": "rebuild-only: app/src/engine/mod.rs Plan::run and app/src/engine/asio.rs direct float buffers"},
+    {"name": "VST3 processor Arc refcount changes per block", "group": "audio latency", "value": 0, "estimated": true, "source": "rebuild-only: app/src/plugins/vst3/processor.rs V3Proc::process"},
+    {"name": "audio thread promotion checks after the first", "group": "audio latency", "value": "one thread-local flag read", "estimated": true, "source": "rebuild-only: app/src/engine/rt.rs enter_audio_thread"},
+    {"name": "plugin scan child poll interval", "group": "plugins", "value": 5, "unit": "ms", "estimated": true, "source": "rebuild-only: app/src/plugins/mod.rs scan_in_child"}
   ]
 }

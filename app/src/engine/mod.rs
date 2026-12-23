@@ -246,12 +246,55 @@ struct ActiveMap {
     toggled: bool,
 }
 
+/// External audio pointers for one callback (or one plan block inside it): the device
+/// inputs and outputs, and how far into the callback this block starts.
+#[derive(Clone, Copy)]
+struct ExtBuffers<'a> {
+    ins: &'a [*const f32],
+    outs: &'a [*mut f32],
+    done: usize,
+}
+
+/// Resolves a plan buffer id to a pointer for this block without touching memory outside it.
+/// 0 is silence, 1..=dev_channels are the device's input buffers, and the rest are pool
+/// buffers. A pool output whose sole consumer is one device output is redirected straight to
+/// the device's output buffer, so the last processor renders into the driver's buffer and the
+/// callback skips its final copy. All pointers share the block's length.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn buf_ptr(id: usize, dev_channels: usize, pool: *const f32, mb: usize, redirect: &[usize], ext: ExtBuffers<'_>) -> *const f32 {
+    if id == 0 {
+        return pool;
+    }
+    if id <= dev_channels {
+        return match ext.ins.get(id - 1) {
+            Some(&p) if !p.is_null() => unsafe { p.add(ext.done) },
+            _ => pool,
+        };
+    }
+    let slot = id - dev_channels;
+    let k = redirect.get(slot).copied().unwrap_or(usize::MAX);
+    if k != usize::MAX {
+        if let Some(&op) = ext.outs.get(k) {
+            if !op.is_null() {
+                return unsafe { op.add(ext.done) };
+            }
+        }
+    }
+    unsafe { pool.add(slot * mb) }
+}
+
 pub struct Plan {
     steps: Vec<Step>,
     pool: Vec<f32>,
     max_block: usize,
+    /// Device input channel count used to number device-input buffers 1..=dev_channels.
+    dev_channels: usize,
     dev_in: Vec<usize>,
     dev_out: Vec<(Vec<usize>, usize)>,
+    /// Per pool buffer slot (buffer id = dev_channels + slot): the device output channel it is
+    /// rendered into directly, or `usize::MAX` when it lives in the pool.
+    redirect: Vec<usize>,
     maps: Vec<ActiveMap>,
     osc: Vec<(usize, u64, i32, u16)>,
     scratch: Vec<MidiEvent>,
@@ -303,13 +346,23 @@ impl Plan {
             p
         };
 
-        // Buffer 0 is always silent; every output channel gets its own buffer.
-        let mut nbuf = 1usize;
+        // Slot 0 is always silent. Pool slot `s` has buffer id dev_ins + s; device inputs
+        // use ids 1..=dev_ins, so they can be read straight from the callback's pointers.
+        let mut slots = 1usize;
         let mut out_buf: Vec<Vec<usize>> = Vec::with_capacity(n);
         for nd in &g.nodes {
-            let outs = if nd.kind == StepKind::AudioIn { dev_ins } else { nd.outs };
-            out_buf.push((0..outs).map(|k| nbuf + k).collect());
-            nbuf += outs;
+            let ids = if nd.kind == StepKind::AudioIn {
+                (0..dev_ins).map(|k| 1 + k).collect()
+            } else {
+                (0..nd.outs)
+                    .map(|_| {
+                        let id = dev_ins + slots;
+                        slots += 1;
+                        id
+                    })
+                    .collect()
+            };
+            out_buf.push(ids);
         }
         let mut steps = Vec::new();
         let mut dev_out: Vec<(Vec<usize>, usize)> = vec![(Vec::new(), 0); dev_outs];
@@ -345,8 +398,8 @@ impl Plan {
             let mut mix = vec![0usize; ins];
             for (ch, list) in sources.iter().enumerate() {
                 if list.len() > 1 {
-                    mix[ch] = nbuf;
-                    nbuf += 1;
+                    mix[ch] = dev_ins + slots;
+                    slots += 1;
                 }
             }
             if nd.kind == StepKind::AudioOut {
@@ -373,21 +426,55 @@ impl Plan {
                 midi_out: Vec::with_capacity(MIDI_OUT_CAP),
             });
         }
-        let mut pool = vec![0.0f32; nbuf * max_block];
+        let mut pool = vec![0.0f32; slots * max_block];
         let base = pool.as_mut_ptr();
-        let ptr = |b: usize| unsafe { base.add(b * max_block) };
+        let slot_of = |id: usize| if id > dev_ins { id - dev_ins } else { 0 };
+        let ptr = |id: usize| unsafe { base.add(slot_of(id) * max_block) };
         for st in &mut steps {
             st.in_ptrs = st
                 .sources
                 .iter()
                 .zip(&st.mix)
                 .map(|(l, &m)| match l.len() {
-                    0 => ptr(0) as *const f32,
+                    0 => base as *const f32,
                     1 => ptr(l[0]) as *const f32,
                     _ => ptr(m) as *const f32,
                 })
                 .collect();
             st.out_ptrs = st.outs.iter().map(|&b| ptr(b)).collect();
+        }
+        // A processor output with one consumer, and that consumer the device output, renders
+        // directly into the device buffer. Everything else stays in the pool and is copied.
+        let total_ids = dev_ins + slots;
+        let mut uses = vec![0usize; total_ids];
+        // The AudioOut step's sources mirror `dev_out` one channel at a time, so count them
+        // once through `dev_out`; only non-output steps read pool buffers on their own.
+        for st in &steps {
+            if st.kind == StepKind::AudioOut {
+                continue;
+            }
+            for list in &st.sources {
+                for &id in list {
+                    if id < total_ids {
+                        uses[id] += 1;
+                    }
+                }
+            }
+        }
+        for (list, _) in &dev_out {
+            for &id in list {
+                if id < total_ids {
+                    uses[id] += 1;
+                }
+            }
+        }
+        let mut redirect = vec![usize::MAX; slots];
+        for (k, (list, _)) in dev_out.iter().enumerate() {
+            if let [id] = list[..] {
+                if id > dev_ins && uses.get(id) == Some(&1) && steps.iter().any(|s| s.kind == StepKind::Proc && s.outs.contains(&id)) {
+                    redirect[id - dev_ins] = k;
+                }
+            }
         }
         let step_of: HashMap<u32, usize> = steps.iter().enumerate().map(|(k, s)| (s.cell.id, k)).collect();
         let maps = g
@@ -404,8 +491,10 @@ impl Plan {
             steps,
             pool,
             max_block,
+            dev_channels: dev_ins,
             dev_in,
             dev_out,
+            redirect,
             maps,
             osc,
             scratch: Vec::with_capacity(MIDI_CAP),
@@ -414,11 +503,6 @@ impl Plan {
         // Keep the audio-thread buffers resident so a page fault can't miss a callback deadline.
         crate::engine::rt::lock_slice(&plan.pool);
         plan
-    }
-
-    #[inline]
-    fn buf(&mut self, b: usize) -> *mut f32 {
-        unsafe { self.pool.as_mut_ptr().add(b * self.max_block) }
     }
 
     fn set_param(&mut self, step: usize, param: i32, value: f32) {
@@ -459,9 +543,13 @@ impl Plan {
         }
     }
 
-    fn run(&mut self, frames: usize, t: &Transport, midi: &[MidiEvent], osc_midi: &[(u64, MidiEvent)]) {
+    #[allow(clippy::too_many_arguments)]
+    fn run(&mut self, frames: usize, t: &Transport, midi: &[MidiEvent], osc_midi: &[(u64, MidiEvent)], ext: ExtBuffers<'_>) {
         let mb = self.max_block;
-        let Plan { steps, scratch, midi_out, pool, .. } = self;
+        let dev_channels = self.dev_channels;
+        let Plan { steps, scratch, midi_out, pool, redirect, .. } = self;
+        let pool_base = pool.as_mut_ptr();
+        let pool_const = pool_base as *const f32;
         for s in steps.iter_mut() {
             s.midi_out.clear();
         }
@@ -492,22 +580,34 @@ impl Plan {
                     }
                 }
             }
-            // Sum inputs that have more than one source.
-            for ch_i in 0..steps[si].sources.len() {
-                if steps[si].sources[ch_i].len() > 1 {
-                    let dst = unsafe { pool.as_mut_ptr().add(steps[si].mix[ch_i] * mb) };
-                    let base = pool.as_ptr();
-                    let d = unsafe { std::slice::from_raw_parts_mut(dst, frames) };
-                    d.fill(0.0);
-                    for &s in &steps[si].sources[ch_i] {
-                        let src = unsafe { std::slice::from_raw_parts(base.add(s * mb), frames) };
-                        d.iter_mut().zip(src).for_each(|(a, b)| *a += *b);
-                    }
-                }
-            }
             let st = &mut steps[si];
+            // Point this step's inputs straight at device inputs or pool buffers, summing any
+            // channel with several cables into its mix buffer. Nothing is copied here.
+            for ch_i in 0..st.sources.len() {
+                let srcs = &st.sources[ch_i];
+                st.in_ptrs[ch_i] = match srcs.len() {
+                    0 => pool_const,
+                    1 => buf_ptr(srcs[0], dev_channels, pool_const, mb, redirect, ext),
+                    _ => {
+                        let dst = unsafe { pool_base.add((st.mix[ch_i] - dev_channels) * mb) };
+                        let d = unsafe { std::slice::from_raw_parts_mut(dst, frames) };
+                        let first = unsafe { std::slice::from_raw_parts(buf_ptr(srcs[0], dev_channels, pool_const, mb, redirect, ext), frames) };
+                        d.copy_from_slice(first);
+                        for &s in &srcs[1..] {
+                            let src = unsafe {
+                                std::slice::from_raw_parts(buf_ptr(s, dev_channels, pool_const, mb, redirect, ext), frames)
+                            };
+                            d.iter_mut().zip(src).for_each(|(a, b)| *a += *b);
+                        }
+                        dst as *const f32
+                    }
+                };
+            }
             if st.kind != StepKind::Proc {
                 continue;
+            }
+            for (o, &id) in st.outs.iter().enumerate() {
+                st.out_ptrs[o] = buf_ptr(id, dev_channels, pool_const, mb, redirect, ext) as *mut f32;
             }
             let args = ProcessArgs {
                 inputs: &st.in_ptrs,
@@ -645,23 +745,27 @@ impl AudioRuntime {
         let mut done = 0;
         while done < frames {
             let n = mb.min(frames - done);
-            for k in 0..plan.dev_in.len() {
-                let d = std::slice::from_raw_parts_mut(plan.buf(plan.dev_in[k]), n);
-                match ins.get(k) {
-                    Some(&p) => d.copy_from_slice(std::slice::from_raw_parts(p.add(done), n)),
-                    None => d.fill(0.0),
-                }
-            }
             let midi: &[MidiEvent] = if done == 0 { &self.midi } else { &[] };
             let osc: &[(u64, MidiEvent)] = if done == 0 { &osc_packed[..n_osc] } else { &[] };
-            plan.run(n, &t, midi, osc);
-            let base = plan.pool.as_ptr();
+            let ext = ExtBuffers { ins, outs, done };
+            plan.run(n, &t, midi, osc, ext);
+            let dev_channels = plan.dev_channels;
+            let pool_base = plan.pool.as_ptr();
+            let redirect = plan.redirect.as_slice();
             for (k, &op) in outs.iter().enumerate() {
+                if op.is_null() {
+                    continue;
+                }
                 let d = std::slice::from_raw_parts_mut(op.add(done), n);
                 match plan.dev_out.get(k) {
                     Some((srcs, mix)) if !srcs.is_empty() => {
                         let b = if srcs.len() == 1 { srcs[0] } else { *mix };
-                        d.copy_from_slice(std::slice::from_raw_parts(base.add(b * mb), n));
+                        let src = buf_ptr(b, dev_channels, pool_base, mb, redirect, ext);
+                        // A redirected last processor already rendered into this output buffer.
+                        if src as *mut f32 == op.add(done) {
+                            continue;
+                        }
+                        d.copy_from_slice(std::slice::from_raw_parts(src, n));
                     }
                     _ => d.fill(0.0),
                 }
@@ -681,6 +785,7 @@ impl AudioRuntime {
         self.load = if inst > self.load { inst } else { self.load * 0.9 + inst * 0.1 };
         sh.cpu.store(self.load.to_bits(), Ordering::Relaxed);
         sh.callbacks.fetch_add(1, Ordering::Relaxed);
+        AUDIO_THREAD.with(|c| c.set(false));
     }
 }
 
@@ -1066,6 +1171,65 @@ mod tests {
         engine.set_plan(Plan::build(&g2, 16, 1, 1));
         let out = render(&engine, &[vec![0.25; 8]], 1, 8);
         assert!(out[0].iter().all(|&v| (v - 0.75).abs() < 1e-6));
+    }
+
+    struct PtrProbe {
+        gain: f32,
+        seen: Arc<Mutex<Vec<(usize, usize)>>>,
+    }
+
+    impl Processor for PtrProbe {
+        fn prepare(&mut self, _: f64, _: usize) {}
+        fn process(&mut self, a: &ProcessArgs) {
+            self.seen.lock().unwrap().push((a.inputs[0] as usize, a.outputs[0] as usize));
+            let s = a.input(0);
+            let d = a.output(0);
+            for (o, x) in d.iter_mut().zip(s) {
+                *o = *x * self.gain;
+            }
+        }
+    }
+
+    fn ptr_probe(id: u32, gain: f32, seen: &Arc<Mutex<Vec<(usize, usize)>>>) -> Arc<NodeCell> {
+        NodeCell::new(id, Some(Box::new(PtrProbe { gain, seen: seen.clone() })))
+    }
+
+    #[test]
+    fn device_io_and_the_last_processor_share_buffers_without_pool_copies() {
+        let mut engine = Engine::new();
+        let first_seen = Arc::new(Mutex::new(Vec::new()));
+        let last_seen = Arc::new(Mutex::new(Vec::new()));
+        let mut g = GraphDesc::default();
+        g.nodes = vec![
+            nd(NodeCell::new(1, None), StepKind::AudioIn, 0, 0),
+            nd(ptr_probe(2, 2.0, &first_seen), StepKind::Proc, 1, 1),
+            nd(ptr_probe(3, 3.0, &last_seen), StepKind::Proc, 1, 1),
+            nd(NodeCell::new(4, None), StepKind::AudioOut, 0, 0),
+        ];
+        g.conns = vec![(1, 0, 2, 0), (2, 0, 3, 0), (3, 0, 4, 0)];
+        engine.set_plan(Plan::build(&g, 16, 1, 1));
+        let input = vec![0.25f32; 32];
+        let mut output = vec![0.0f32; 32];
+        let ip = [input.as_ptr()];
+        let op = [output.as_mut_ptr()];
+        {
+            let mut rt = engine.runtime.lock().unwrap();
+            unsafe { rt.process(&ip, &op, 32) };
+        }
+        let first = first_seen.lock().unwrap().clone();
+        let last = last_seen.lock().unwrap().clone();
+        assert!(!in_audio_thread(), "the audio-thread flag is cleared when the callback returns");
+        assert_eq!((first.len(), last.len()), (2, 2));
+        // The input feeds the first processor straight from the device's buffer.
+        assert_eq!(first[0].0, input.as_ptr() as usize);
+        assert_eq!(first[1].0, unsafe { input.as_ptr().add(16) } as usize);
+        // The last processor renders straight into the device's output buffer.
+        assert_eq!(last[0].1, output.as_ptr() as usize);
+        assert_eq!(last[1].1, unsafe { output.as_ptr().add(16) } as usize);
+        // Two processors in a chain still hand off through the pool between them.
+        assert_eq!(last[0].0, first[0].1);
+        assert_ne!(first[0].1, output.as_ptr() as usize);
+        assert!(output.iter().all(|&v| (v - 1.5).abs() < 1e-6), "{output:?}");
     }
 
     #[test]

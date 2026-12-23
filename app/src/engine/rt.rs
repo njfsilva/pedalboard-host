@@ -8,7 +8,7 @@
 
 #[cfg(windows)]
 mod imp {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
     use std::ptr::null_mut;
 
@@ -27,11 +27,16 @@ mod imp {
     }
 
     thread_local! {
+        static ENTERED: Cell<bool> = const { Cell::new(false) };
         static STATE: RefCell<Option<Realtime>> = const { RefCell::new(None) };
     }
 
-    /// Promote the calling thread once. Calling it again on the same thread is cheap and safe.
+    /// Promote the calling thread once. Calling it again on the same thread is a single
+    /// thread-local read, so the audio callback can call it every block without overhead.
     pub fn enter_audio_thread() {
+        if ENTERED.with(|c| c.get()) {
+            return;
+        }
         STATE.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.is_some() {
@@ -57,6 +62,7 @@ mod imp {
             }
             *slot = Some(Realtime { mmcss });
         });
+        ENTERED.with(|c| c.set(true));
     }
 
     /// Best-effort lock of a buffer's pages. Quotas differ per machine, so failure is ignored.
