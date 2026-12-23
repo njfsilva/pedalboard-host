@@ -97,39 +97,61 @@ impl V3Proc {
         self.out_buses = bus_table(&self.out_ch, &mut self.out_ptrs);
     }
 
-    fn midi(&mut self, ev: &MidiEvent, frames: usize) {
-        let offset = (ev.frame as usize).min(frames - 1) as i32;
-        let ch = (ev.data[0] & 0x0F) as i16;
-        let (d1, d2) = (ev.data[1] & 0x7F, ev.data[2] & 0x7F);
-        let mut e = Event { bus_index: 0, sample_offset: offset, ppq_position: 0.0, flags: EVENT_IS_LIVE, kind: 0, body: EventBody { raw: [0; 3] } };
-        match ev.status() {
-            0x90 if d2 > 0 => {
-                e.kind = EVENT_NOTE_ON;
-                e.body.note_on = NoteOn { channel: ch, pitch: d1 as i16, tuning: 0.0, velocity: d2 as f32 / 127.0, length: 0, note_id: -1 };
-            }
-            0x80 | 0x90 => {
-                e.kind = EVENT_NOTE_OFF;
-                e.body.note_off = NoteOff { channel: ch, pitch: d1 as i16, velocity: d2 as f32 / 127.0, note_id: -1, tuning: 0.0 };
-            }
-            0xA0 => {
-                e.kind = EVENT_POLY_PRESSURE;
-                e.body.poly = PolyPressure { channel: ch, pitch: d1 as i16, pressure: d2 as f32 / 127.0, note_id: -1 };
-            }
-            // Controllers reach VST3 plugins as parameters, through the plugin's own MIDI mapping.
-            0xB0 => return self.midi_param(ch, d1 as usize, d2 as f64 / 127.0, offset),
-            0xD0 => return self.midi_param(ch, CTRL_AFTERTOUCH, d1 as f64 / 127.0, offset),
-            0xE0 => return self.midi_param(ch, CTRL_PITCH_BEND, ((d2 as u32) << 7 | d1 as u32) as f64 / 16383.0, offset),
-            _ => return,
-        }
-        self.events.push(e);
-    }
+}
 
-    fn midi_param(&mut self, ch: i16, ctrl: usize, value: f64, offset: i32) {
-        let id = self.midi_map[ch as usize * MIDI_CTRLS + ctrl];
-        if id != u32::MAX {
-            self.params_in.add(id, offset, value);
-            let _ = self.to_ui.push((id, value));
+/// Turns one MIDI event into a plugin event or, for controllers, a parameter change.
+#[allow(clippy::too_many_arguments)]
+fn midi_event(
+    ev: &MidiEvent,
+    frames: usize,
+    events: &mut EventList,
+    params_in: &mut ParamChanges,
+    midi_map: &[u32],
+    to_ui: &mut rtrb::Producer<(u32, f64)>,
+) {
+    let offset = (ev.frame as usize).min(frames - 1) as i32;
+    let ch = (ev.data[0] & 0x0F) as i16;
+    let (d1, d2) = (ev.data[1] & 0x7F, ev.data[2] & 0x7F);
+    let mut e = Event { bus_index: 0, sample_offset: offset, ppq_position: 0.0, flags: EVENT_IS_LIVE, kind: 0, body: EventBody { raw: [0; 3] } };
+    match ev.status() {
+        0x90 if d2 > 0 => {
+            e.kind = EVENT_NOTE_ON;
+            e.body.note_on = NoteOn { channel: ch, pitch: d1 as i16, tuning: 0.0, velocity: d2 as f32 / 127.0, length: 0, note_id: -1 };
         }
+        0x80 | 0x90 => {
+            e.kind = EVENT_NOTE_OFF;
+            e.body.note_off = NoteOff { channel: ch, pitch: d1 as i16, velocity: d2 as f32 / 127.0, note_id: -1, tuning: 0.0 };
+        }
+        0xA0 => {
+            e.kind = EVENT_POLY_PRESSURE;
+            e.body.poly = PolyPressure { channel: ch, pitch: d1 as i16, pressure: d2 as f32 / 127.0, note_id: -1 };
+        }
+        // Controllers reach VST3 plugins as parameters, through the plugin's own MIDI mapping.
+        0xB0 => return midi_param(ch, d1 as usize, d2 as f64 / 127.0, offset, params_in, midi_map, to_ui),
+        0xD0 => return midi_param(ch, CTRL_AFTERTOUCH, d1 as f64 / 127.0, offset, params_in, midi_map, to_ui),
+        0xE0 => {
+            let value = ((d2 as u32) << 7 | d1 as u32) as f64 / 16383.0;
+            return midi_param(ch, CTRL_PITCH_BEND, value, offset, params_in, midi_map, to_ui);
+        }
+        _ => return,
+    }
+    events.push(e);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn midi_param(
+    ch: i16,
+    ctrl: usize,
+    value: f64,
+    offset: i32,
+    params_in: &mut ParamChanges,
+    midi_map: &[u32],
+    to_ui: &mut rtrb::Producer<(u32, f64)>,
+) {
+    let id = midi_map[ch as usize * MIDI_CTRLS + ctrl];
+    if id != u32::MAX {
+        params_in.add(id, offset, value);
+        let _ = to_ui.push((id, value));
     }
 }
 
@@ -165,8 +187,7 @@ impl Processor for V3Proc {
         }
         // State transfers and latency restarts run between blocks. Leave queued edits
         // intact and keep the other branches running while this instance is busy.
-        let shared = Arc::clone(&self.shared);
-        let Ok(mut pending) = shared.processing.try_lock() else {
+        let Ok(mut pending) = self.shared.processing.try_lock() else {
             for i in 0..a.outputs.len() {
                 a.output(i).fill(0.0);
             }
@@ -178,7 +199,7 @@ impl Processor for V3Proc {
         self.events.clear();
         self.events_out.clear();
         for ev in a.midi_in {
-            self.midi(ev, n);
+            midi_event(ev, n, &mut self.events, &mut self.params_in, &self.midi_map, &mut self.to_ui);
         }
         let t = a.transport;
         let ppq = t.ppq();

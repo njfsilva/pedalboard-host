@@ -251,7 +251,7 @@ fn scan_in_child(path: &Path) -> Result<Vec<PluginInfo>, String> {
                 timed_out = true;
                 break;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             Err(_) => break,
         }
     }

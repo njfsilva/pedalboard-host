@@ -37,7 +37,7 @@ pub struct LatencyRoutes {
 impl Plan {
     pub fn latency_routes(&self) -> LatencyRoutes {
         let output_sources: Vec<_> = self.dev_out.iter().flat_map(|(sources, _)| sources.iter().copied()).collect();
-        let buffer_count = self.pool.len() / self.max_block;
+        let buffer_count = self.pool.len() / self.max_block + self.dev_channels;
         let mut feeds_output = vec![false; buffer_count];
         for &source in &output_sources {
             feeds_output[source] = true;

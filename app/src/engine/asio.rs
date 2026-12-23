@@ -610,8 +610,23 @@ impl Drop for AsioDevice {
 mod tests {
     use super::*;
     use crate::engine::bridge::Timing;
-    use crate::engine::{Engine, GraphDesc, NodeCell, NodeDesc, Plan, StepKind};
+    use crate::engine::{Engine, GraphDesc, NodeCell, NodeDesc, Plan, ProcessArgs, Processor, StepKind};
+    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
+
+    struct SilentProc {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Processor for SilentProc {
+        fn prepare(&mut self, _: f64, _: usize) {}
+        fn process(&mut self, a: &ProcessArgs) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            for i in 0..a.outputs.len() {
+                a.output(i).fill(0.0);
+            }
+        }
+    }
 
     fn loopback_engine(frames: usize) -> Engine {
         let node = |id: u32, kind: StepKind| NodeDesc {
@@ -667,6 +682,34 @@ mod tests {
             info.sample_rate, info.block, info.preferred_block, info.low_latency_buffer, info.in_latency, info.out_latency
         );
         assert!(info.block > 0 && info.preferred_block >= info.block as u32);
+        let calls = Arc::new(AtomicUsize::new(0));
+        if !info.active_ins.is_empty() && !info.active_outs.is_empty() {
+            // Exercise the zero-copy input/output plan against the real driver with silence.
+            let proc_node = NodeDesc {
+                cell: NodeCell::new(2, Some(Box::new(SilentProc { calls: calls.clone() }))),
+                kind: StepKind::Proc,
+                ins: 1,
+                outs: 1,
+                midi_channel: 0,
+                osc_midi: 0,
+                has_osc_midi: false,
+            };
+            let io = |id, kind| NodeDesc {
+                cell: NodeCell::new(id, None),
+                kind,
+                ins: 0,
+                outs: 0,
+                midi_channel: 0,
+                osc_midi: 0,
+                has_osc_midi: false,
+            };
+            let g = GraphDesc {
+                nodes: vec![io(1, StepKind::AudioIn), proc_node, io(3, StepKind::AudioOut)],
+                conns: vec![(1, 0, 2, 0), (2, 0, 3, 0)],
+                ..Default::default()
+            };
+            engine.set_plan(Plan::build(&g, info.block, info.active_ins.len(), info.active_outs.len()));
+        }
         engine.start().expect("start ASIO driver");
         let before = engine.shared.callbacks.load(Ordering::Relaxed);
         let deadline = Instant::now() + std::time::Duration::from_secs(2);
@@ -676,6 +719,7 @@ mod tests {
         let got = engine.shared.callbacks.load(Ordering::Relaxed);
         engine.close();
         assert!(got >= before + 20, "only {} ASIO callbacks arrived", got - before);
+        assert!(calls.load(Ordering::Relaxed) > 0, "the plan did not process the driver's buffers");
         // Reopening with an explicit buffer keeps that exact choice.
         cfg.buffer_size = 512;
         let info = engine.open(&cfg, 0).expect("reopen ASIO explicitly");
