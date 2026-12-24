@@ -809,11 +809,25 @@ mod tests {
             assert_eq!((av.get_binary)(attrs, ke.as_ptr(), &mut out_ptr, &mut out_len), OK);
             assert_eq!(out_len, 0);
 
-            // Querying an unknown interface fails cleanly.
+            // Querying an unknown interface or a null id fails cleanly.
             let mut out = msg;
             assert_eq!((host_vt.query_interface)(host, &IID_COMPONENT, &mut out), NO_INTERFACE);
             assert!(out.is_null());
+            let mut null_out = msg;
+            assert_eq!((host_vt.query_interface)(host, std::ptr::null(), &mut null_out), NO_INTERFACE);
+            assert!(null_out.is_null());
+            assert_eq!((av.get_string)(attrs, ks.as_ptr(), full.as_mut_ptr(), 1), FALSE);
+            assert_eq!((av.get_string)(attrs, ks.as_ptr(), std::ptr::null_mut(), 16), FALSE);
+            assert_eq!((av.get_binary)(attrs, kb.as_ptr(), std::ptr::null_mut(), &mut out_len), FALSE);
+            assert_eq!((av.get_binary)(attrs, missing.as_ptr(), &mut out_ptr, &mut out_len), FALSE);
             assert_eq!((msg_vt.release)(msg), 0);
+
+            let list_iid = IID_ATTRIBUTE_LIST;
+            let mut list = null_mut();
+            assert_eq!((host_vt.create_instance)(host, &list_iid, &list_iid, &mut list), OK);
+            assert!(!list.is_null());
+            let lv = &**(list as *const *const AttributeListVtbl);
+            assert_eq!((lv.release)(list), 0);
         }
     }
 
@@ -914,5 +928,121 @@ mod tests {
             assert_eq!((vt.get_event_count)(p), 1);
             assert_eq!(l.events()[0].kind, 4);
         }
+    }
+
+    #[test]
+    fn memory_stream_rewind_resets_the_cursor_and_take_empties_the_buffer() {
+        let s = MemStream::new(vec![5, 6, 7]);
+        let p = s.ptr();
+        let mut buf = [0u8; 2];
+        let mut done = 0i32;
+        unsafe {
+            let vt = &**(p as *const *const BStreamVtbl);
+            assert_eq!((vt.read)(p, buf.as_mut_ptr() as *mut c_void, 2, &mut done), OK);
+            assert_eq!((done, buf), (2, [5, 6]));
+        }
+        s.rewind();
+        unsafe {
+            let vt = &**(p as *const *const BStreamVtbl);
+            assert_eq!((vt.read)(p, buf.as_mut_ptr() as *mut c_void, 2, &mut done), OK);
+            assert_eq!((done, buf), (2, [5, 6]));
+        }
+        assert_eq!(s.take(), vec![5, 6, 7]);
+        assert!(s.take().is_empty());
+    }
+
+    #[test]
+    fn memory_stream_drop_releases_its_com_reference() {
+        let s = MemStream::new(Vec::new());
+        let p = s.ptr();
+        unsafe {
+            let vt = &**(p as *const *const BStreamVtbl);
+            assert_eq!((vt.add_ref)(p), 2);
+            drop(s);
+            // The extra reference keeps the stream alive while checking the drop released one.
+            assert_eq!((vt.add_ref)(p), 2);
+            assert_eq!((vt.release)(p), 1);
+            assert_eq!((vt.release)(p), 0);
+        }
+    }
+
+    #[test]
+    fn message_drop_releases_its_attribute_list() {
+        let msg = new_message();
+        unsafe {
+            let mvt = &**(msg as *const *const MessageVtbl);
+            let attrs = (mvt.get_attributes)(msg);
+            let avt = &**(attrs as *const *const AttributeListVtbl);
+            assert_eq!((avt.add_ref)(attrs), 2);
+            assert_eq!((mvt.release)(msg), 0);
+            assert_eq!((avt.add_ref)(attrs), 2);
+            assert_eq!((avt.release)(attrs), 1);
+            assert_eq!((avt.release)(attrs), 0);
+        }
+    }
+
+    #[test]
+    fn new_frame_creates_a_plug_frame_object() {
+        let f = new_frame();
+        assert!(!f.is_null());
+        unsafe {
+            let raw = f as *mut c_void;
+            let vt = &**(raw as *const *const PlugFrameVtbl);
+            let mut out = null_mut();
+            assert_eq!((vt.query_interface)(raw, &IID_PLUG_FRAME, &mut out), OK);
+            assert_eq!(out, raw);
+            assert_eq!((vt.release)(out), 1);
+            let mut rect = ViewRect { left: 0, top: 0, right: 10, bottom: 20 };
+            assert_eq!((vt.resize_view)(raw, null_mut(), &mut rect), INVALID_ARG);
+            assert_eq!((vt.resize_view)(raw, raw, null_mut()), INVALID_ARG);
+            let mut wrong = raw;
+            assert_eq!((vt.query_interface)(raw, &IID_BSTREAM, &mut wrong), NO_INTERFACE);
+            assert!(wrong.is_null());
+            assert_eq!((vt.release)(raw), 0);
+        }
+    }
+
+    #[test]
+    fn parameter_queue_merges_same_or_earlier_points_and_caps_at_max_points() {
+        let mut q = ParamQueue { vtbl: &QUEUE_VTBL, id: 7, count: 0, points: [(0, 0.0); MAX_POINTS] };
+        assert_eq!(q.push(5, 0.1), 0);
+        assert_eq!(q.push(5, 0.2), 0);
+        assert_eq!(q.push(4, 0.3), 0);
+        assert_eq!((q.count, q.points[0]), (1, (5, 0.3)));
+        assert_eq!(q.push(6, 0.4), 1);
+        assert_eq!((q.count, q.points[1]), (2, (6, 0.4)));
+        for i in 0..20 {
+            q.push(10 + i, i as f64);
+        }
+        assert_eq!(q.count as usize, MAX_POINTS);
+        assert_eq!(q.points[MAX_POINTS - 1], (29, 19.0));
+    }
+
+    #[test]
+    fn parameter_changes_clear_drops_all_queues_and_skips_unused_ones() {
+        let mut c = ParamChanges::new(2);
+        c.add(1, 0, 0.25);
+        let p = c.ptr();
+        unsafe {
+            let vt = &**(p as *const *const ParameterChangesVtbl);
+            let mut id = 2u32;
+            let mut index = -1;
+            assert!(!(vt.add_parameter_data)(p, &id, &mut index).is_null());
+            assert_eq!(index, 1);
+            assert_eq!((vt.get_parameter_count)(p), 2);
+            // A queue with no points contributes nothing to the block's final values.
+            assert_eq!(c.last_values().collect::<Vec<_>>(), vec![(1, 0.25)]);
+            c.clear();
+            assert_eq!((vt.get_parameter_count)(p), 0);
+            assert!(c.last_values().next().is_none());
+            assert!((vt.get_parameter_data)(p, 0).is_null());
+            id = 5;
+            index = -1;
+            assert!(!(vt.add_parameter_data)(p, &id, &mut index).is_null());
+            assert_eq!(index, 0);
+            assert!(c.last_values().next().is_none());
+        }
+        c.add(5, 0, 0.75);
+        assert_eq!(c.last_values().collect::<Vec<_>>(), vec![(5, 0.75)]);
     }
 }

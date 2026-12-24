@@ -38,7 +38,7 @@ pub(super) fn sniff(path: &Path) -> Result<Format, String> {
     let mut f = File::open(path).map_err(|e| e.to_string())?;
     let mut head = read_head(&mut f)?;
     let at = id3_len(&head);
-    if at > 0 {
+    if at != 0 {
         f.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
         head = read_head(&mut f)?;
     }
@@ -53,14 +53,10 @@ pub(super) fn sniff(path: &Path) -> Result<Format, String> {
 
 /// The first 12 bytes, zero-filled past the end of a shorter file.
 fn read_head(f: &mut File) -> Result<[u8; 12], String> {
+    let mut buf = Vec::with_capacity(12);
+    f.by_ref().take(12).read_to_end(&mut buf).map_err(|e| e.to_string())?;
     let mut head = [0u8; 12];
-    let mut n = 0;
-    while n < head.len() {
-        match f.read(&mut head[n..]).map_err(|e| e.to_string())? {
-            0 => break,
-            k => n += k,
-        }
-    }
+    head[..buf.len()].copy_from_slice(&buf);
     Ok(head)
 }
 
@@ -69,7 +65,7 @@ fn id3_len(head: &[u8]) -> u64 {
     if head.len() < 10 || &head[..3] != b"ID3" {
         return 0;
     }
-    let body = head[6..10].iter().fold(0u64, |n, &b| n << 7 | (b & 0x7f) as u64);
+    let body = head[6..10].iter().fold(0u64, |n, &b| (n << 7) + (b & 0x7f) as u64);
     10 + body + if head[5] & 0x10 != 0 { 10 } else { 0 }
 }
 
@@ -80,8 +76,7 @@ pub(super) fn read_flac(path: &Path, at: u64) -> Result<Samples, String> {
     let info = r.streaminfo();
     let ch = info.channels.max(1) as usize;
     let scale = 1.0 / (1u64 << (info.bits_per_sample.clamp(1, 32) - 1)) as f32;
-    let room = info.samples.unwrap_or(0).min(1 << 24) as usize;
-    let mut data = vec![Vec::with_capacity(room); ch];
+    let mut data = vec![Vec::new(); ch];
     let mut blocks = r.blocks();
     let mut buf = Vec::new();
     while let Some(block) = blocks.read_next_or_eof(buf).map_err(|e| e.to_string())? {
@@ -480,5 +475,186 @@ mod tests {
         let got = read_media(&p);
         let _ = std::fs::remove_file(&p);
         assert!(got.is_err());
+    }
+
+    static COM_RELEASES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[repr(C)]
+    struct FakeVtbl {
+        _slot0: unsafe extern "system" fn(*mut c_void) -> u32,
+        _slot1: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+
+    #[repr(C)]
+    struct FakeCom {
+        vtbl: &'static FakeVtbl,
+    }
+
+    unsafe extern "system" fn release_com(_: *mut c_void) -> u32 {
+        COM_RELEASES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        0
+    }
+
+    static FAKE_VTBL: FakeVtbl = FakeVtbl { _slot0: release_com, _slot1: release_com, release: release_com };
+
+    #[test]
+    fn id3_tags_are_measured_including_footer_flag_and_bad_heads() {
+        assert_eq!(id3_len(b""), 0);
+        assert_eq!(id3_len(b"ID3"), 0);
+        assert_eq!(id3_len(b"ID3\x04\x00\x10\x00\x00\x00"), 0);
+        assert_eq!(id3_len(b"not an id3 tag"), 0);
+        assert_eq!(id3_len(b"ID3\x04\x00\x00\x00\x00\x00\x00"), 10);
+        assert_eq!(id3_len(b"ID3\x04\x00\x01\x7f\x7f\x7f\x7f"), 10 + 0x0fff_ffff);
+        // High bits in the size bytes are ignored, and low flag bits don't add a footer.
+        assert_eq!(id3_len(b"ID3\x04\x00\x01\x80\x80\x80\x80"), 10);
+        assert_eq!(id3_len(b"ID3\x04\x00\x10\x00\x00\x00\x01"), 10 + 1 + 10);
+    }
+
+    #[test]
+    fn sniff_reads_rf64_bw64_short_files_and_rejects_missing_ones() {
+        let cases: [(&[u8], Format); 5] = [
+            (b"RF64\0\0\0\0WAVE", Format::Wav),
+            (b"BW64\0\0\0\0WAVE", Format::Wav),
+            (b"RF64\0\0\0\0AVI ", Format::Other),
+            (b"RIFF", Format::Other),
+            (b"FORM\0\0\0\0", Format::Aiff),
+        ];
+        for (i, (bytes, want)) in cases.into_iter().enumerate() {
+            let p = temp_file(&format!("sniff{i}"), bytes);
+            let got = sniff(&p);
+            let _ = std::fs::remove_file(&p);
+            assert_eq!(got, Ok(want), "case {i}");
+        }
+        let missing = std::env::temp_dir().join(format!("pedalhost-test-{}-missing.sound", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        assert!(sniff(&missing).is_err());
+    }
+
+    #[test]
+    fn ogg_reader_reports_bad_and_missing_files_instead_of_silence() {
+        let bad = temp_file("bad.ogg", b"OggS not a vorbis stream");
+        assert!(read_ogg(&bad).is_err());
+        let _ = std::fs::remove_file(&bad);
+        let missing = std::env::temp_dir().join(format!("pedalhost-test-{}-missing.ogg", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        assert!(read_ogg(&missing).is_err());
+    }
+
+    #[test]
+    fn guids_pack_into_windows_com_memory_order() {
+        let g = guid(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00);
+        assert_eq!((g.0, g.1, g.2, g.3), (0x1122_3344, 0x5566, 0x7788, [0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00]));
+        assert_ne!((MT_MAJOR_TYPE.0, MT_MAJOR_TYPE.1, MT_MAJOR_TYPE.2, MT_MAJOR_TYPE.3), (0, 0, 0, [0; 8]));
+        assert_ne!((guid(1).0, guid(1).1, guid(1).2, guid(1).3), (0, 0, 0, [0; 8]));
+    }
+
+    #[test]
+    fn windows_error_codes_become_plain_messages_and_check_only_accepts_success() {
+        assert_eq!(why(0xC00D_36C4u32 as i32), "Windows can't read this kind of sound file");
+        assert_eq!(why(0xC00D_36B3u32 as i32), "the file holds no sound");
+        assert_eq!(why(0xC00D_5212u32 as i32), "Windows has no decoder for the sound in this file");
+        assert_eq!(why(0xC00D_36B4u32 as i32), "Windows has no decoder for the sound in this file");
+        assert_eq!(why(0x8007_0002u32 as i32), "the file wasn't found");
+        assert_eq!(why(0x8007_0003u32 as i32), "the file wasn't found");
+        assert_eq!(why(0x8007_AB12u32 as i32), "Windows couldn't read the sound in this file (error 0x8007AB12)");
+        assert_eq!(check(0), Ok(()));
+        assert_eq!(check(7), Ok(()));
+        assert_eq!(check(0xC00D_36B3u32 as i32), Err("the file holds no sound".into()));
+    }
+
+    #[test]
+    fn com_releases_non_null_objects_through_out_and_leaves_null_alone() {
+        COM_RELEASES.store(0, std::sync::atomic::Ordering::Relaxed);
+        let obj = FakeCom { vtbl: &FAKE_VTBL };
+        let raw = &obj as *const FakeCom as *mut c_void;
+        let mut c = Com::null();
+        let out = c.out();
+        assert!(!out.is_null());
+        unsafe { *out = raw };
+        assert_eq!(c.0, raw);
+        drop(c);
+        assert_eq!(COM_RELEASES.load(std::sync::atomic::Ordering::Relaxed), 1);
+        drop(Com::null());
+        assert_eq!(COM_RELEASES.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn read_media_reports_missing_and_nonsense_files() {
+        let missing = std::env::temp_dir().join(format!("pedalhost-test-{}-missing.mp3", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        assert!(read_media(&missing).is_err());
+        let junk = temp_file("nonsense.mp3", b"not audio at all");
+        let got = read_media(&junk);
+        let _ = std::fs::remove_file(&junk);
+        assert!(got.is_err());
+    }
+
+    fn layout(bits: u32, float: bool, channels: usize) -> Layout {
+        Layout { channels, rate: 48000.0, bits, float }
+    }
+
+    #[test]
+    fn decoder_layout_converts_every_sample_format_into_channels() {
+        let mut d = vec![vec![], vec![]];
+        let mut b = Vec::new();
+        for (l, r) in [(1.0f32, -0.5f32), (0.25, 2.0)] {
+            b.extend(l.to_le_bytes());
+            b.extend(r.to_le_bytes());
+        }
+        layout(32, true, 2).take(&b, &mut d).unwrap();
+        assert_eq!(d, vec![vec![1.0, 0.25], vec![-0.5, 2.0]]);
+
+        let mut d = vec![vec![], vec![]];
+        let mut b = Vec::new();
+        for (l, r) in [(0.5f64, -1.25f64), (0.0, 1.0)] {
+            b.extend(l.to_le_bytes());
+            b.extend(r.to_le_bytes());
+        }
+        layout(64, true, 2).take(&b, &mut d).unwrap();
+        assert_eq!(d, vec![vec![0.5, 0.0], vec![-1.25, 1.0]]);
+
+        let mut d = vec![vec![], vec![]];
+        layout(8, false, 2).take(&[128, 0, 255, 192], &mut d).unwrap();
+        assert_eq!(d, vec![vec![0.0, 127.0 / 128.0], vec![-1.0, 0.5]]);
+
+        let mut d = vec![vec![], vec![]];
+        let mut b = Vec::new();
+        for (l, r) in [(16384i16, i16::MIN), (0, -16384)] {
+            b.extend(l.to_le_bytes());
+            b.extend(r.to_le_bytes());
+        }
+        layout(16, false, 2).take(&b, &mut d).unwrap();
+        assert_eq!(d, vec![vec![0.5, 0.0], vec![-1.0, -0.5]]);
+
+        let i24 = |v: i32| {
+            let b = v.to_le_bytes();
+            [b[0], b[1], b[2]]
+        };
+        let mut d = vec![vec![], vec![]];
+        let mut b = Vec::new();
+        for (l, r) in [(0x40_0000i32, -0x80_0000i32), (0, -0x40_0000)] {
+            b.extend(i24(l));
+            b.extend(i24(r));
+        }
+        layout(24, false, 2).take(&b, &mut d).unwrap();
+        assert_eq!(d, vec![vec![0.5, 0.0], vec![-1.0, -0.5]]);
+
+        let mut d = vec![vec![], vec![]];
+        let mut b = Vec::new();
+        for (l, r) in [(0x4000_0000i32, i32::MIN), (0, -0x4000_0000)] {
+            b.extend(l.to_le_bytes());
+            b.extend(r.to_le_bytes());
+        }
+        layout(32, false, 2).take(&b, &mut d).unwrap();
+        assert_eq!(d, vec![vec![0.5, 0.0], vec![-1.0, -0.5]]);
+    }
+
+    #[test]
+    fn decoder_layout_rejects_unsupported_bit_depths() {
+        let mut d = vec![vec![], vec![]];
+        let err = layout(12, false, 2).take(&[0u8; 6], &mut d).unwrap_err();
+        assert!(err.contains("12-bit"), "{err}");
+        assert!(d.iter().all(|ch| ch.is_empty()));
     }
 }
