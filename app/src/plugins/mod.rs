@@ -142,13 +142,17 @@ pub fn scan_file(path: &Path) -> Result<Vec<PluginInfo>, String> {
 
 const MARK: &str = "@@PEDALBOARD-SCAN@@";
 
-/// Entry point of the `--scan-plugin <file>` child process.
-pub fn scan_child_main(path: &str) {
+fn scan_child_line(path: &str) -> String {
     let r = scan_file(Path::new(path));
     let text = serde_json::to_string(&r).unwrap_or_else(|_| "{\"Err\":\"encoding\"}".into());
+    format!("{MARK}{text}")
+}
+
+/// Entry point of the `--scan-plugin <file>` child process.
+pub fn scan_child_main(path: &str) {
     use std::io::Write;
     let mut out = std::io::stdout();
-    let _ = writeln!(out, "{MARK}{text}");
+    let _ = writeln!(out, "{}", scan_child_line(path));
     let _ = out.flush();
 }
 
@@ -222,18 +226,40 @@ pub fn start_scan(files: Vec<PathBuf>, repaint: impl Fn() + Send + 'static) -> S
     Scan { rx, cancel }
 }
 
+#[derive(Debug, PartialEq)]
+enum ChildPoll {
+    Exited,
+    Running,
+    TimedOut,
+    Failed,
+}
+
+fn poll_child(status: Result<Option<()>, ()>, elapsed: Duration, timeout: Duration) -> ChildPoll {
+    match status {
+        Ok(Some(())) => ChildPoll::Exited,
+        Ok(None) if elapsed > timeout => ChildPoll::TimedOut,
+        Ok(None) => ChildPoll::Running,
+        Err(()) => ChildPoll::Failed,
+    }
+}
+
+fn child_result(text: &str, timed_out: bool) -> Result<Vec<PluginInfo>, String> {
+    if let Some(line) = text.lines().rev().find_map(|l| l.find(MARK).map(|i| &l[i + MARK.len()..])) {
+        return serde_json::from_str::<Result<Vec<PluginInfo>, String>>(line.trim()).map_err(|e| e.to_string())?;
+    }
+    Err(if timed_out { "The plugin took too long to load.".into() } else { "The plugin crashed while being examined.".into() })
+}
+
 fn scan_in_child(path: &Path) -> Result<Vec<PluginInfo>, String> {
     use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut child = Command::new(exe)
-        .arg("--scan-plugin")
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(0x0800_0000)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("--scan-plugin").arg(path).creation_flags(0x0800_0000);
+    scan_child_output(&mut cmd)
+}
+
+fn scan_child_output(cmd: &mut Command) -> Result<Vec<PluginInfo>, String> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let mut stdout = child.stdout.take().ok_or("no output")?;
     let reader = std::thread::spawn(move || {
         let mut s = String::new();
@@ -241,25 +267,23 @@ fn scan_in_child(path: &Path) -> Result<Vec<PluginInfo>, String> {
         s
     });
     let started = Instant::now();
+    let timeout = Duration::from_secs(20);
     let mut timed_out = false;
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() > Duration::from_secs(20) => {
+        let status = child.try_wait().map(|o| o.map(|_| ())).map_err(|_| ());
+        match poll_child(status, started.elapsed(), timeout) {
+            ChildPoll::Exited | ChildPoll::Failed => break,
+            ChildPoll::TimedOut => {
                 let _ = child.kill();
                 let _ = child.wait();
                 timed_out = true;
                 break;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(_) => break,
+            ChildPoll::Running => std::thread::sleep(Duration::from_millis(5)),
         }
     }
     let text = reader.join().unwrap_or_default();
-    if let Some(line) = text.lines().rev().find_map(|l| l.find(MARK).map(|i| &l[i + MARK.len()..])) {
-        return serde_json::from_str::<Result<Vec<PluginInfo>, String>>(line.trim()).map_err(|e| e.to_string())?;
-    }
-    Err(if timed_out { "The plugin took too long to load.".into() } else { "The plugin crashed while being examined.".into() })
+    child_result(&text, timed_out)
 }
 
 /// Reads a NUL-terminated byte string written by a plugin.
@@ -287,6 +311,52 @@ mod tests {
 
     fn info(format: &str, uid: &str, file: &str) -> PluginInfo {
         PluginInfo { name: "p".into(), format: format.into(), uid: uid.into(), file: file.into(), ..Default::default() }
+    }
+
+    struct FakeUi {
+        state: Vec<u8>,
+        program: i32,
+        renamed: Option<(i32, String)>,
+    }
+
+    impl PluginUi for FakeUi {
+        fn name(&self) -> String { "Fake".into() }
+        fn num_params(&self) -> i32 { 1 }
+        fn param_name(&self, _i: i32) -> String { "P".into() }
+        fn param_value(&self, _i: i32) -> f32 { 0.0 }
+        fn param_text(&self, _i: i32) -> String { String::new() }
+        fn set_param(&mut self, _i: i32, _v: f32) {}
+        fn num_programs(&self) -> i32 { 2 }
+        fn program(&self) -> i32 { self.program }
+        fn set_program(&mut self, i: i32) { self.program = i; }
+        fn program_name(&self, _i: i32) -> String { "Init".into() }
+        fn get_state(&mut self) -> Vec<u8> { self.state.clone() }
+        fn set_state(&mut self, data: &[u8]) -> bool { self.state = data.to_vec(); true }
+        fn rename_program(&mut self, i: i32, name: &str) { self.renamed = Some((i, name.to_string())); }
+        fn has_editor(&self) -> bool { false }
+        fn open_editor(&mut self, _owner: isize, _on_top: bool, _fixed_size: bool) -> Result<(), String> { Err("no editor".into()) }
+        fn editor_open(&self) -> bool { false }
+        fn close_editor(&mut self) {}
+        fn idle(&mut self) -> bool { false }
+        fn latency(&self) -> u32 { 0 }
+    }
+
+    #[test]
+    fn plugin_ui_defaults_delegate_state_and_report_no_editor_or_channel_names() {
+        let mut ui = FakeUi { state: vec![9, 8], program: 1, renamed: None };
+        assert_eq!(ui.program_state(), vec![9, 8]);
+        ui.set_state(&[7, 6]);
+        assert_eq!(ui.program_state(), vec![7, 6]);
+
+        ui.select_program_after_state(0);
+        assert_eq!(ui.program(), 0);
+
+        assert!(ui.editor_window().is_none());
+        assert_eq!(ui.input_name(0), "");
+        assert_eq!(ui.output_name(3), "");
+        ui.set_editor_on_top(true);
+        ui.rename_program(1, "Lead");
+        assert_eq!(ui.renamed, Some((1, "Lead".to_string())));
     }
 
     #[test]
@@ -321,6 +391,109 @@ mod tests {
         assert_eq!(c_text(b""), "");
         assert_eq!(c_text(&[0xC3, 0xA9, 0]), "é");
         assert_eq!(c_text(b"\0later"), "");
+    }
+
+    #[test]
+    fn child_polling_times_out_only_after_the_deadline_and_other_states_win() {
+        let timeout = Duration::from_secs(20);
+        assert_eq!(poll_child(Ok(Some(())), Duration::from_secs(100), timeout), ChildPoll::Exited);
+        assert_eq!(poll_child(Err(()), Duration::from_secs(100), timeout), ChildPoll::Failed);
+        assert_eq!(poll_child(Ok(None), Duration::from_millis(19_999), timeout), ChildPoll::Running);
+        assert_eq!(poll_child(Ok(None), timeout, timeout), ChildPoll::Running);
+        assert_eq!(poll_child(Ok(None), Duration::from_millis(20_001), timeout), ChildPoll::TimedOut);
+    }
+
+    #[test]
+    fn child_results_decode_the_last_marked_line_and_explain_missing_results() {
+        let p = PluginInfo { name: "Synth".into(), format: "VST3".into(), uid: "abc".into(), file: r"C:\Plugins\Synth.vst3".into(), ..Default::default() };
+        let ok_line = serde_json::to_string(&Ok::<Vec<PluginInfo>, String>(vec![p.clone()])).unwrap();
+        let text = format!("noise {MARK}{ok_line}\n");
+        assert_eq!(child_result(&text, false).unwrap(), vec![p.clone()]);
+
+        let err_line = serde_json::to_string(&Err::<Vec<PluginInfo>, String>("broken".to_string())).unwrap();
+        let text = format!("{MARK}{ok_line}\nnoise {MARK}{err_line}");
+        assert_eq!(child_result(&text, false).unwrap_err(), "broken");
+
+        assert!(child_result(&format!("{MARK}{{\"Ok\":["), false).is_err());
+        assert_eq!(child_result("no marker", true).unwrap_err(), "The plugin took too long to load.");
+        assert_eq!(child_result("", false).unwrap_err(), "The plugin crashed while being examined.");
+    }
+
+    #[test]
+    fn scan_children_and_scanning_report_broken_plugin_files() {
+        let dir = tmp_dir("scan-child");
+        let path = dir.join("broken.dll");
+        std::fs::write(&path, b"").unwrap();
+
+        let line = scan_child_line(&path.display().to_string());
+        assert!(line.starts_with(MARK), "{line}");
+        let parsed: Result<Vec<PluginInfo>, String> = serde_json::from_str(line.strip_prefix(MARK).unwrap()).unwrap();
+        assert!(parsed.is_err());
+
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "exit", "0"]);
+        assert_eq!(scan_child_output(&mut cmd).unwrap_err(), "The plugin crashed while being examined.");
+
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let r = repaints.clone();
+        let scan = start_scan(vec![path.clone()], move || {
+            r.fetch_add(1, Ordering::Relaxed);
+        });
+        let (mut scanning, mut failed) = (0, 0);
+        loop {
+            match scan.rx.recv_timeout(Duration::from_secs(30)).expect("scan finishes") {
+                ScanMsg::Scanning(name, i, total) => {
+                    assert_eq!(name, path.display().to_string());
+                    assert_eq!((i, total), (0, 1));
+                    scanning += 1;
+                }
+                ScanMsg::Found(_) => panic!("a broken file must not be reported as a plugin"),
+                ScanMsg::Failed(name, err) => {
+                    assert_eq!(name, path.display().to_string());
+                    assert_eq!(err, "The plugin crashed while being examined.");
+                    failed += 1;
+                }
+                ScanMsg::Done => break,
+            }
+        }
+        assert_eq!((scanning, failed), (1, 1));
+        assert!(repaints.load(Ordering::Relaxed) >= 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scan_file_routes_by_extension_and_reports_broken_plugin_files() {
+        let dir = tmp_dir("scan-file");
+        let dll = dir.join("broken.DLL");
+        let vst3 = dir.join("broken.VST3");
+        std::fs::write(&dll, b"").unwrap();
+        std::fs::write(&vst3, b"").unwrap();
+        let e2 = scan_file(&dll).unwrap_err();
+        assert!(e2.starts_with("Could not load "), "{e2}");
+        let e3 = scan_file(&vst3).unwrap_err();
+        assert!(e3.starts_with("Could not load the plugin:"), "{e3}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn candidate_walk_reaches_nested_folders_but_stops_after_eight_levels() {
+        let root = tmp_dir("candidate-depth");
+        let base = root.join("deep");
+        let mut dir = base.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..9 {
+            dir = dir.join(format!("d{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            if i == 1 {
+                std::fs::write(dir.join("Shallow.dll"), b"").unwrap();
+            }
+        }
+        std::fs::write(dir.join("TooDeep.dll"), b"").unwrap();
+
+        let out = candidates(&[base.display().to_string()], &[]);
+        let rel: Vec<String> = out.iter().map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/")).collect();
+        assert_eq!(rel, ["deep/d0/d1/Shallow.dll"]);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
