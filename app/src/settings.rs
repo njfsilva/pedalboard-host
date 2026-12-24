@@ -159,7 +159,39 @@ impl Default for Settings {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DIR_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
+}
+
+/// Points `dir()` at a throwaway folder for one test thread and cleans it up on drop.
+#[cfg(test)]
+struct DirOverride {
+    previous: Option<PathBuf>,
+    directory: PathBuf,
+}
+
+#[cfg(test)]
+impl DirOverride {
+    fn set(directory: PathBuf) -> Self {
+        let previous = DIR_OVERRIDE.with(|slot| slot.replace(Some(directory.clone())));
+        DirOverride { previous, directory }
+    }
+}
+
+#[cfg(test)]
+impl Drop for DirOverride {
+    fn drop(&mut self) {
+        DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = self.previous.take());
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
 pub fn dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = DIR_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return path;
+    }
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join("PedalboardHost")
 }
@@ -342,5 +374,85 @@ mod tests {
         assert_eq!(list, ["/d.wav", "/a.wav", "/c.wav"]);
         push_recent(&mut list, "/e.wav", 0);
         assert!(list.is_empty());
+    }
+
+    #[test]
+    fn settings_directory_ends_with_pedalboard_host() {
+        let path = dir();
+        assert_eq!(path.file_name(), Some(std::ffi::OsStr::new("PedalboardHost")));
+        assert!(path.parent().is_some(), "the settings folder lives under a base directory");
+    }
+
+    #[test]
+    fn save_writes_settings_and_load_reads_them_back() {
+        let temp = std::env::temp_dir().join(format!("pedalboard-settings-round-trip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let _guard = DirOverride::set(temp.clone());
+        assert_eq!(dir(), temp, "the test override redirects the settings folder");
+
+        assert_eq!(Settings::load(), Settings::default(), "a missing settings file loads defaults");
+        let mut expected = Settings::default();
+        expected.osc_port = 4321;
+        expected.colour_scheme = "midnight".into();
+        expected.recent_sounds = vec![r"C:\Music\loop.wav".into()];
+        expected.save();
+
+        let file = temp.join("settings.json");
+        assert!(file.is_file(), "save creates the settings directory and writes settings.json");
+        let on_disk: Settings = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(on_disk, expected);
+        assert_eq!(Settings::load(), expected);
+    }
+
+    #[test]
+    fn recent_sounds_globals_publish_remember_and_take_once() {
+        publish_recent(&[]);
+        let _ = take_recent();
+        assert!(recent_sounds().is_empty());
+        assert_eq!(take_recent(), None, "nothing is pending after a clean reset");
+
+        let twelve: Vec<String> = (1..=12).map(|i| format!(r"C:\sounds\{i}.wav")).collect();
+        publish_recent(&twelve);
+        assert_eq!(recent_sounds(), twelve[..10].to_vec());
+        assert_eq!(take_recent(), None, "publishing a loaded list does not mark it pending");
+
+        publish_recent(&[r"C:\only.wav".to_string()]);
+        assert_eq!(recent_sounds(), vec![r"C:\only.wav".to_string()]);
+
+        publish_recent(&[]);
+        remember_sound("   ");
+        assert!(recent_sounds().is_empty(), "blank paths are ignored");
+        assert_eq!(take_recent(), None, "blank paths do not mark the list pending");
+
+        remember_sound(r"  C:\a.wav  ");
+        assert_eq!(recent_sounds(), vec![r"C:\a.wav".to_string()]);
+        assert_eq!(take_recent(), Some(vec![r"C:\a.wav".to_string()]));
+        assert_eq!(take_recent(), None, "the pending list is handed out only once");
+
+        for i in 2..=11 {
+            remember_sound(&format!(r"C:\{i}.wav"));
+        }
+        remember_sound(r"C:\5.wav");
+        let expected: Vec<String> = [
+            r"C:\5.wav",
+            r"C:\11.wav",
+            r"C:\10.wav",
+            r"C:\9.wav",
+            r"C:\8.wav",
+            r"C:\7.wav",
+            r"C:\6.wav",
+            r"C:\4.wav",
+            r"C:\3.wav",
+            r"C:\2.wav",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(recent_sounds(), expected);
+        assert_eq!(take_recent(), Some(expected));
+        assert_eq!(take_recent(), None);
+
+        publish_recent(&[]);
+        assert!(recent_sounds().is_empty());
     }
 }

@@ -24,14 +24,15 @@ fn loggable(bytes: &[u8]) -> bool {
 
 #[derive(Default)]
 pub struct Inputs {
+    // Held only so the connections stay open until `Inputs` is dropped.
+    #[allow(dead_code)]
     conns: Vec<MidiInputConnection<()>>,
 }
 
 impl Inputs {
-    pub fn count(&self) -> usize {
-        self.conns.len()
-    }
-
+    // The OS MIDI port enumeration and connection calls are concrete `midir` types and need
+    // real hardware to exercise, so unit tests cannot cover this boundary.
+    #[mutants::skip]
     pub fn open(enabled: &[String], to_audio: Arc<Mutex<rtrb::Producer<MidiEvent>>>, to_ui: Sender<Incoming>, ctx: egui::Context) -> (Inputs, Vec<String>) {
         let (mut conns, mut errors) = (Vec::new(), Vec::new());
         for name in port_names() {
@@ -69,6 +70,8 @@ impl Inputs {
     }
 }
 
+// Enumerates real OS MIDI ports through `midir`, which cannot be unit-tested without hardware.
+#[mutants::skip]
 pub fn port_names() -> Vec<String> {
     let Ok(mi) = MidiInput::new(CLIENT) else { return Vec::new() };
     mi.ports().iter().filter_map(|p| mi.port_name(p).ok()).collect()

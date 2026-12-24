@@ -1,0 +1,10 @@
+# Fast mutation-testing gate for pure logic with deterministic unit tests.
+# UI rendering, OS/COM glue and live audio-device orchestration are out of scope here.
+# Run from app/: cargo mutants --in-place
+examine_globs = [
+    "src/tempo.rs",
+    "src/engine/latency.rs",
+    "src/settings.rs",
+    "src/midi.rs",
+]
+minimum_test_timeout = 120.0
