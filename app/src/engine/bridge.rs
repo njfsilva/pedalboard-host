@@ -511,10 +511,6 @@ mod tests {
     }
 
     #[test]
-    // These exact offsets pin the current low-latency reserve contract: startup prime =
-    // render period + capture period + jitter + 2, capped at half the ring, with a 2 ms fade.
-    // Continuity, drift and stall bounds are covered by the earlier resampling tests; retune
-    // these expectations together if that contract is deliberately changed.
     fn timing_reports_configured_and_updated_device_latencies() {
         let timing = Timing::new(48000.0, 96, 24000.0, 72);
         let delay = timing.delay();
@@ -539,6 +535,10 @@ mod tests {
         assert_eq!(rx.timing.delay().bridge_ms, 0.0);
     }
 
+    // These exact offsets pin the current low-latency reserve contract: startup prime =
+    // render period + capture period + jitter + 2, capped at half the ring, with a 2 ms fade.
+    // Companion tests below cover continuity, clock drift and resampling bounds; retune these
+    // expectations together if that contract is deliberately changed.
     #[test]
     fn connect_sizes_capacity_for_large_blocks_and_oversubscribed_ratios() {
         let t = Instant::now();
