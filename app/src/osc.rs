@@ -133,7 +133,10 @@ pub fn parse_packet(b: &[u8], out: &mut Vec<Message>, depth: u32) {
     }
     if b.starts_with(b"#bundle\0") {
         let mut pos = 16;
-        while let Some(size) = read4(b, &mut pos).map(|s| i32::from_be_bytes(s).max(0) as usize) {
+        while let Some(rest) = b.get(pos..) {
+            let Some(h) = rest.get(..4) else { break };
+            let size = i32::from_be_bytes([h[0], h[1], h[2], h[3]]).max(0) as usize;
+            pos += 4;
             let Some(inner) = b.get(pos..pos + size) else { break };
             parse_packet(inner, out, depth + 1);
             pos += size;
@@ -214,9 +217,29 @@ mod tests {
         assert_eq!(midi_bytes(&floats), Some([144, 60, 100]));
         let short = Message { address: "/n".into(), tags: "f".into(), args: vec![Arg::F(0.5)] };
         assert_eq!(midi_bytes(&short), None);
-        // A status byte below 0x80 is not a MIDI status.
+        // Exactly two ints or floats are not a MIDI message.
+        let two_ints = Message { address: "/n".into(), tags: "ii".into(), args: vec![Arg::I(0x90), Arg::I(60)] };
+        assert_eq!(midi_bytes(&two_ints), None);
+        let two_floats = Message { address: "/n".into(), tags: "ff".into(), args: vec![Arg::F(144.0), Arg::F(60.0)] };
+        assert_eq!(midi_bytes(&two_floats), None);
+        // A status byte below 0x80 is not a MIDI status, whether an int or float.
         let bad = Message { address: "/n".into(), tags: "iii".into(), args: vec![Arg::I(60), Arg::I(100), Arg::I(0)] };
         assert_eq!(midi_bytes(&bad), None);
+        let bad_floats = Message { address: "/n".into(), tags: "fff".into(), args: vec![Arg::F(60.0), Arg::F(100.0), Arg::F(0.0)] };
+        assert_eq!(midi_bytes(&bad_floats), None);
+        // A MIDI argument wins over ints and floats; ints win over floats regardless of order.
+        let midi_and_ints = Message {
+            address: "/n".into(),
+            tags: "iiim".into(),
+            args: vec![Arg::I(0x80), Arg::I(40), Arg::I(20), Arg::Midi([0, 0x91, 61, 101])],
+        };
+        assert_eq!(midi_bytes(&midi_and_ints), Some([0x91, 61, 101]));
+        let mixed = Message {
+            address: "/n".into(),
+            tags: "fffiii".into(),
+            args: vec![Arg::F(1.0), Arg::F(2.0), Arg::F(3.0), Arg::I(0x80), Arg::I(40), Arg::I(20)],
+        };
+        assert_eq!(midi_bytes(&mixed), Some([0x80, 40, 20]));
     }
 
     #[test]
@@ -333,7 +356,20 @@ mod tests {
         parse_packet(&bad_bundle, &mut out, 0);
         assert!(out.is_empty());
 
-        // Bundles nested more than 8 deep are ignored.
+        // Bundles nested more than 8 deep are ignored, while exactly 8 deep still decode.
+        let mut eight = osc_msg("/edge", "i", &7i32.to_be_bytes());
+        for _ in 0..8 {
+            eight = bundle(&[eight]);
+        }
+        let mut out = Vec::new();
+        parse_packet(&eight, &mut out, 0);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].address.as_str(), &out[0].args), ("/edge", &vec![Arg::I(7)]));
+        let nine = bundle(&[eight]);
+        let mut out = Vec::new();
+        parse_packet(&nine, &mut out, 0);
+        assert!(out.is_empty());
+
         let mut deep = osc_msg("/deep", "", &[]);
         for _ in 0..10 {
             deep = bundle(&[deep]);
@@ -341,5 +377,25 @@ mod tests {
         let mut out = Vec::new();
         parse_packet(&deep, &mut out, 0);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn extended_tags_parse_and_unknown_tags_stop_argument_decoding() {
+        let mut args = Vec::new();
+        args.extend_from_slice(&0x72i32.to_be_bytes());
+        args.extend_from_slice(&osc_str("Text"));
+        args.extend_from_slice(&9i64.to_be_bytes());
+        let pkt = osc_msg("/ext", "rSt", &args);
+        let mut out = Vec::new();
+        parse_packet(&pkt, &mut out, 0);
+        assert_eq!(out[0].tags, "rSt");
+        assert_eq!(out[0].args, vec![Arg::I(0x72), Arg::S("Text".into()), Arg::H(9)]);
+
+        // An unknown tag stops decoding the remaining arguments but keeps what came before it.
+        let pkt = osc_msg("/odd", "iqf", &[1, 2, 3, 4, 0, 0, 0, 0]);
+        let mut out = Vec::new();
+        parse_packet(&pkt, &mut out, 0);
+        assert_eq!(out[0].tags, "iqf");
+        assert_eq!(out[0].args, vec![Arg::I(0x0102_0304)]);
     }
 }
