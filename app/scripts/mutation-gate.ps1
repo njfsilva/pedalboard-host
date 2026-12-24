@@ -44,8 +44,18 @@ try {
 } finally {
     # A mutant in dir() can make tests using the real settings path write or overwrite this file.
     if ($hadSettingsFile) {
-        Copy-Item -Force $settingsBackup $settingsFile -ErrorAction SilentlyContinue
-        Remove-Item -Force $settingsBackup -ErrorAction SilentlyContinue
+        $restored = $false
+        try {
+            Copy-Item -Force -ErrorAction Stop $settingsBackup $settingsFile
+            $restored = (Get-FileHash $settingsBackup).Hash -eq (Get-FileHash $settingsFile).Hash
+        } catch {
+            $restored = $false
+        }
+        if ($restored) {
+            Remove-Item -Force $settingsBackup -ErrorAction SilentlyContinue
+        } else {
+            Write-Warning "Could not restore $settingsFile; original backup kept at $settingsBackup."
+        }
     } elseif (Test-Path $settingsFile) {
         Remove-Item -Force $settingsFile -ErrorAction SilentlyContinue
     }

@@ -438,8 +438,10 @@ mod tests {
         assert_eq!(child_result("", false).unwrap_err(), "The plugin crashed while being examined.");
     }
 
+    #[cfg(windows)]
     #[test]
     fn child_commands_decode_marker_results_report_crashes_and_enforce_timeouts() {
+        use std::os::windows::process::CommandExt;
         let dir = tmp_dir("scan-child");
         let plugin = info("VST3", "abc", r"C:\Plugins\Synth.vst3");
         let payload = dir.join("payload.txt");
@@ -447,19 +449,19 @@ mod tests {
         let ok_line = format!("{MARK}{}\r\n", serde_json::to_string(&Ok::<Vec<PluginInfo>, String>(vec![plugin.clone()])).unwrap());
         std::fs::write(&payload, ok_line).unwrap();
         let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "type"]).arg(&payload);
+        cmd.arg("/C").raw_arg(format!("type \"{}\"", payload.display()));
         assert_eq!(scan_child_output(&mut cmd).unwrap(), vec![plugin]);
 
         let err_line = format!("{MARK}{}\r\n", serde_json::to_string(&Err::<Vec<PluginInfo>, String>("broken".into())).unwrap());
         std::fs::write(&payload, err_line).unwrap();
         let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "type"]).arg(&payload);
+        cmd.arg("/C").raw_arg(format!("type \"{}\"", payload.display()));
         assert_eq!(scan_child_output(&mut cmd).unwrap_err(), "broken");
 
         let empty = dir.join("empty.txt");
         std::fs::write(&empty, "noise without a marker\n").unwrap();
         let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "type"]).arg(&empty);
+        cmd.arg("/C").raw_arg(format!("type \"{}\"", empty.display()));
         assert_eq!(scan_child_output(&mut cmd).unwrap_err(), "The plugin crashed while being examined.");
 
         let mut slow = Command::new("ping");
