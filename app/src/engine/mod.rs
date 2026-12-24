@@ -333,11 +333,6 @@ impl Plan {
                 }
             }
         }
-        let placed: Vec<bool> = {
-            let mut p = vec![false; n];
-            order.iter().for_each(|&i| p[i] = true);
-            p
-        };
         let pos_of: Vec<usize> = {
             let mut p = vec![usize::MAX; n];
             for (k, &i) in order.iter().enumerate() {
@@ -378,7 +373,7 @@ impl Plan {
                     continue;
                 }
                 let Some(&si) = idx.get(&s) else { continue };
-                if !placed[si] || pos_of[si] >= pos_of[i] {
+                if pos_of[si] >= pos_of[i] {
                     continue;
                 }
                 if dc == MIDI_PIN || sc == MIDI_PIN {
@@ -397,7 +392,7 @@ impl Plan {
             }
             let mut mix = vec![0usize; ins];
             for (ch, list) in sources.iter().enumerate() {
-                if list.len() > 1 {
+                if list.len() >= 2 {
                     mix[ch] = dev_ins + slots;
                     slots += 1;
                 }
@@ -410,14 +405,15 @@ impl Plan {
             if nd.kind == StepKind::AudioIn {
                 dev_in = out_buf[i].clone();
             }
+            let out_ids = out_buf[i].clone();
             steps.push(Step {
                 cell: nd.cell.clone(),
                 kind: nd.kind,
                 sources,
                 mix,
-                in_ptrs: Vec::new(),
-                out_ptrs: Vec::new(),
-                outs: out_buf[i].clone(),
+                in_ptrs: vec![std::ptr::null(); ins],
+                out_ptrs: vec![std::ptr::null_mut(); out_ids.len()],
+                outs: out_ids,
                 gets_midi,
                 midi_channel: nd.midi_channel,
                 midi_from,
@@ -426,27 +422,10 @@ impl Plan {
                 midi_out: Vec::with_capacity(MIDI_OUT_CAP),
             });
         }
-        let mut pool = vec![0.0f32; slots * max_block];
-        let base = pool.as_mut_ptr();
-        let slot_of = |id: usize| if id > dev_ins { id - dev_ins } else { 0 };
-        let ptr = |id: usize| unsafe { base.add(slot_of(id) * max_block) };
-        for st in &mut steps {
-            st.in_ptrs = st
-                .sources
-                .iter()
-                .zip(&st.mix)
-                .map(|(l, &m)| match l.len() {
-                    0 => base as *const f32,
-                    1 => ptr(l[0]) as *const f32,
-                    _ => ptr(m) as *const f32,
-                })
-                .collect();
-            st.out_ptrs = st.outs.iter().map(|&b| ptr(b)).collect();
-        }
+        let pool = vec![0.0f32; slots * max_block];
         // A processor output with one consumer, and that consumer the device output, renders
         // directly into the device buffer. Everything else stays in the pool and is copied.
-        let total_ids = dev_ins + slots;
-        let mut uses = vec![0usize; total_ids];
+        let mut uses = vec![0usize; dev_ins + slots];
         // The AudioOut step's sources mirror `dev_out` one channel at a time, so count them
         // once through `dev_out`; only non-output steps read pool buffers on their own.
         for st in &steps {
@@ -455,24 +434,22 @@ impl Plan {
             }
             for list in &st.sources {
                 for &id in list {
-                    if id < total_ids {
-                        uses[id] += 1;
-                    }
+                    uses[id] += 1;
                 }
             }
         }
         for (list, _) in &dev_out {
             for &id in list {
-                if id < total_ids {
-                    uses[id] += 1;
-                }
+                uses[id] += 1;
             }
         }
         let mut redirect = vec![usize::MAX; slots];
         for (k, (list, _)) in dev_out.iter().enumerate() {
             if let [id] = list[..] {
-                if id > dev_ins && uses.get(id) == Some(&1) && steps.iter().any(|s| s.kind == StepKind::Proc && s.outs.contains(&id)) {
-                    redirect[id - dev_ins] = k;
+                if let Some(slot) = id.checked_sub(dev_ins).filter(|&s| s != 0) {
+                    if uses[id] == 1 && steps.iter().any(|s| s.kind == StepKind::Proc && s.outs.contains(&id)) {
+                        redirect[slot] = k;
+                    }
                 }
             }
         }
@@ -938,6 +915,8 @@ impl Engine {
         f32::from_bits(self.shared.cpu.load(Ordering::Relaxed))
     }
 
+    #[mutants::skip]
+    // Reads delay state from an open hardware device; the update arithmetic is tested in mixed.rs.
     pub fn mixed_delay(&self) -> Option<bridge::Delay> {
         match self.device.as_ref()? {
             Device::Mixed(d) => d.delay(self.info.as_ref()?),
@@ -992,6 +971,8 @@ impl Engine {
         self.info = None;
     }
 
+    #[mutants::skip]
+    // Opens a native audio driver's control panel; needs a real driver window.
     pub fn control_panel(&self) {
         match &self.device {
             Some(Device::Asio(d)) => d.control_panel(),
@@ -1000,11 +981,13 @@ impl Engine {
         }
     }
 
+    #[mutants::skip]
+    // Reads failure flags set by live driver callbacks; the mixed-route flag helper is tested.
     pub fn device_lost(&self) -> bool {
         match &self.device {
             Some(Device::Asio(_)) => asio::reset_requested(),
             Some(Device::Cpal(d)) => d.failed(),
-            Some(Device::Mixed(d)) => d.device_lost(),
+            Some(Device::Mixed(d)) => mixed::lost_flag(asio::reset_requested(), &d.failed),
             None => false,
         }
     }
@@ -1582,5 +1565,441 @@ mod tests {
         assert_eq!((f.hash, f.index, f.kind, f.value, f.midi), (7, 2, OSC_FLOAT, 0.5, [0; 3]));
         let m = OscEvent::midi(9, [0x90, 60, 100]);
         assert_eq!((m.hash, m.index, m.kind, m.value, m.midi), (9, 0, OSC_MIDI, 0.0, [0x90, 60, 100]));
+    }
+
+    struct ThreadProbe {
+        seen: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl Processor for ThreadProbe {
+        fn prepare(&mut self, _sample_rate: f64, _max_block: usize) {}
+        fn process(&mut self, a: &ProcessArgs) {
+            self.seen.lock().unwrap().push(in_audio_thread());
+            for i in 0..a.outputs.len() {
+                a.output(i).fill(0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn in_audio_thread_is_true_only_while_a_callback_processes() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let cell = NodeCell::new(1, Some(Box::new(ThreadProbe { seen: seen.clone() })));
+        let mut g = GraphDesc::default();
+        g.nodes = vec![
+            nd(NodeCell::new(0, None), StepKind::AudioIn, 0, 0),
+            nd(cell, StepKind::Proc, 1, 1),
+            nd(NodeCell::new(2, None), StepKind::AudioOut, 0, 0),
+        ];
+        g.conns = vec![(0, 0, 1, 0), (1, 0, 2, 0)];
+        let mut engine = Engine::new();
+        engine.set_plan(Plan::build(&g, 8, 1, 1));
+        assert!(!in_audio_thread());
+        let _ = render(&engine, &[vec![0.0; 4]], 1, 4);
+        assert_eq!(*seen.lock().unwrap(), vec![true]);
+        assert!(!in_audio_thread(), "the flag clears when the callback returns");
+    }
+
+    struct BareProc;
+
+    impl Processor for BareProc {
+        fn prepare(&mut self, _sample_rate: f64, _max_block: usize) {}
+        fn process(&mut self, _a: &ProcessArgs) {}
+    }
+
+    #[test]
+    fn processors_that_emit_no_midi_report_zero_events() {
+        let mut out = [MidiEvent::default(); 4];
+        assert_eq!(BareProc.drain_midi(&mut out), 0);
+    }
+
+    struct ConstProc(f32);
+
+    impl Processor for ConstProc {
+        fn prepare(&mut self, _sample_rate: f64, _max_block: usize) {}
+        fn process(&mut self, a: &ProcessArgs) {
+            for i in 0..a.outputs.len() {
+                a.output(i).fill(self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn buf_ptr_resolves_silence_inputs_outputs_and_pool_slots() {
+        let pool = vec![0.0f32; 8 * 8];
+        let ins_data = [vec![1.0f32; 8], vec![2.0f32; 8]];
+        let mut outs_data = [vec![3.0f32; 8], vec![4.0f32; 8]];
+        let ins: Vec<*const f32> = ins_data.iter().map(|v| v.as_ptr()).collect();
+        let outs: Vec<*mut f32> = outs_data.iter_mut().map(|v| v.as_mut_ptr()).collect();
+        let ext = ExtBuffers { ins: &ins, outs: &outs, done: 2 };
+        let pool_ptr = pool.as_ptr();
+
+        assert_eq!(buf_ptr(0, 2, pool_ptr, 8, &[], ext), pool_ptr);
+        assert_eq!(buf_ptr(1, 2, pool_ptr, 8, &[], ext), unsafe { ins_data[0].as_ptr().add(2) });
+        assert_eq!(buf_ptr(2, 2, pool_ptr, 8, &[], ext), unsafe { ins_data[1].as_ptr().add(2) });
+
+        let missing: [*const f32; 0] = [];
+        let ext_missing = ExtBuffers { ins: &missing, outs: &outs, done: 2 };
+        assert_eq!(buf_ptr(1, 2, pool_ptr, 8, &[], ext_missing), pool_ptr);
+        let null_in = [std::ptr::null::<f32>()];
+        let ext_null_in = ExtBuffers { ins: &null_in, outs: &outs, done: 2 };
+        assert_eq!(buf_ptr(1, 2, pool_ptr, 8, &[], ext_null_in), pool_ptr);
+
+        assert_eq!(buf_ptr(5, 2, pool_ptr, 8, &[], ext), unsafe { pool_ptr.add(3 * 8) });
+        assert_eq!(buf_ptr(2, 0, pool_ptr, 8, &[], ext), unsafe { pool_ptr.add(2 * 8) });
+
+        let redirect = [usize::MAX, 1, 0, usize::MAX];
+        assert_eq!(buf_ptr(3, 2, pool_ptr, 8, &redirect, ext), unsafe { outs_data[1].as_ptr().add(2) });
+        assert_eq!(buf_ptr(4, 2, pool_ptr, 8, &redirect, ext), unsafe { outs_data[0].as_ptr().add(2) });
+        assert_eq!(buf_ptr(5, 2, pool_ptr, 8, &redirect, ext), unsafe { pool_ptr.add(3 * 8) });
+
+        let redirect_missing = [usize::MAX, 3];
+        assert_eq!(buf_ptr(3, 2, pool_ptr, 8, &redirect_missing, ext), unsafe { pool_ptr.add(1 * 8) });
+        let redirect_null = [usize::MAX, 0];
+        let null_out = [std::ptr::null_mut::<f32>()];
+        let ext_null_out = ExtBuffers { ins: &ins, outs: &null_out, done: 2 };
+        assert_eq!(buf_ptr(3, 2, pool_ptr, 8, &redirect_null, ext_null_out), unsafe { pool_ptr.add(1 * 8) });
+    }
+
+    #[test]
+    fn audio_inputs_and_outputs_keep_channels_separate() {
+        let mut engine = Engine::new();
+        let seen = Arc::new(Seen::default());
+        let cell = probe_cell(1, 2.0, Vec::new(), &seen);
+        let mut g = GraphDesc::default();
+        g.nodes = vec![
+            nd(NodeCell::new(0, None), StepKind::AudioIn, 0, 0),
+            nd(cell, StepKind::Proc, 2, 2),
+            nd(NodeCell::new(2, None), StepKind::AudioOut, 0, 0),
+        ];
+        g.conns = vec![(0, 0, 1, 0), (0, 1, 1, 1), (1, 0, 2, 0), (1, 1, 2, 1)];
+        engine.set_plan(Plan::build(&g, 16, 2, 2));
+        let frames = 8;
+        let out = render(&engine, &[vec![0.125; frames], vec![0.25; frames]], 2, frames);
+        assert!(out[0].iter().all(|&v| (v - 0.25).abs() < 1e-6));
+        assert!(out[1].iter().all(|&v| (v - 0.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn parallel_processors_get_distinct_output_buffers() {
+        let mut engine = Engine::new();
+        let a = probe_cell(1, 2.0, Vec::new(), &Arc::new(Seen::default()));
+        let b = probe_cell(2, 3.0, Vec::new(), &Arc::new(Seen::default()));
+        let mut g = GraphDesc::default();
+        g.nodes = vec![
+            nd(NodeCell::new(0, None), StepKind::AudioIn, 0, 0),
+            nd(a, StepKind::Proc, 1, 1),
+            nd(b, StepKind::Proc, 1, 1),
+            nd(NodeCell::new(3, None), StepKind::AudioOut, 0, 0),
+        ];
+        g.conns = vec![(0, 0, 1, 0), (0, 0, 2, 0), (1, 0, 3, 0), (2, 0, 3, 1)];
+        engine.set_plan(Plan::build(&g, 16, 1, 2));
+        let out = render(&engine, &[vec![0.25; 8]], 2, 8);
+        assert!(out[0].iter().all(|&v| (v - 0.5).abs() < 1e-6), "{:?}", out[0]);
+        assert!(out[1].iter().all(|&v| (v - 0.75).abs() < 1e-6), "{:?}", out[1]);
+    }
+
+    #[test]
+    fn mixing_uses_private_scratch_space_when_the_sum_node_comes_first() {
+        let mut engine = Engine::new();
+        let sum = probe_cell(12, 1.0, Vec::new(), &Arc::new(Seen::default()));
+        let a = probe_cell(10, 1.0, Vec::new(), &Arc::new(Seen::default()));
+        let b = probe_cell(11, 2.0, Vec::new(), &Arc::new(Seen::default()));
+        let mut g = GraphDesc::default();
+        g.nodes = vec![
+            nd(NodeCell::new(0, None), StepKind::AudioIn, 0, 0),
+            nd(sum, StepKind::Proc, 1, 1),
+            nd(a, StepKind::Proc, 1, 1),
+            nd(b, StepKind::Proc, 1, 1),
+            nd(NodeCell::new(13, None), StepKind::AudioOut, 0, 0),
+        ];
+        g.conns = vec![(0, 0, 10, 0), (0, 0, 11, 0), (10, 0, 12, 0), (11, 0, 12, 0), (12, 0, 13, 0)];
+        engine.set_plan(Plan::build(&g, 16, 1, 1));
+        let out = render(&engine, &[vec![0.25; 8]], 1, 8);
+        assert!(out[0].iter().all(|&v| (v - 0.75).abs() < 1e-6), "{:?}", out[0]);
+    }
+
+    #[test]
+    fn a_fanout_buffer_feeding_a_processor_and_an_output_stays_in_the_pool() {
+        let mut engine = Engine::new();
+        let a_seen = Arc::new(Mutex::new(Vec::new()));
+        let b_seen = Arc::new(Mutex::new(Vec::new()));
+        let mut g = GraphDesc::default();
+        g.nodes = vec![
+            nd(NodeCell::new(0, None), StepKind::AudioIn, 0, 0),
+            nd(ptr_probe(1, 2.0, &a_seen), StepKind::Proc, 1, 1),
+            nd(ptr_probe(2, 3.0, &b_seen), StepKind::Proc, 1, 1),
+            nd(NodeCell::new(3, None), StepKind::AudioOut, 0, 0),
+        ];
+        g.conns = vec![(0, 0, 1, 0), (1, 0, 2, 0), (1, 0, 3, 0), (2, 0, 3, 1)];
+        engine.set_plan(Plan::build(&g, 16, 1, 2));
+        let input = vec![0.25f32; 8];
+        let mut out = vec![vec![0.0f32; 8]; 2];
+        let ip = [input.as_ptr()];
+        let op: Vec<*mut f32> = out.iter_mut().map(|v| v.as_mut_ptr()).collect();
+        {
+            let mut rt = engine.runtime.lock().unwrap();
+            unsafe { rt.process(&ip, &op, 8) };
+        }
+        let a = a_seen.lock().unwrap().clone();
+        let b = b_seen.lock().unwrap().clone();
+        assert!(out[0].iter().all(|&v| (v - 0.5).abs() < 1e-6));
+        assert!(out[1].iter().all(|&v| (v - 1.5).abs() < 1e-6));
+        // The fanout keeps A in the pool; only B's sole output is redirected to the device.
+        assert_eq!(b[0].0, a[0].1, "B reads A's pool buffer");
+        assert_ne!(a[0].1, out[0].as_ptr() as usize, "A must not render straight into the device output");
+        assert_ne!(b[0].0, out[0].as_ptr() as usize);
+        assert_eq!(b[0].1, unsafe { out[1].as_ptr().add(0) } as usize);
+    }
+
+    #[test]
+    fn a_non_processor_source_buffer_is_not_redirected_into_an_output() {
+        let mut g = GraphDesc::default();
+        let midi = NodeDesc { cell: NodeCell::new(1, None), kind: StepKind::MidiIn, ins: 0, outs: 1, midi_channel: 0, osc_midi: 0, has_osc_midi: false };
+        g.nodes = vec![midi, nd(NodeCell::new(2, None), StepKind::AudioOut, 0, 0)];
+        g.conns = vec![(1, 0, 2, 0)];
+        let mut engine = Engine::new();
+        engine.set_plan(Plan::build(&g, 8, 0, 1));
+        let mut out = vec![vec![1.0f32; 8]];
+        let op = [out[0].as_mut_ptr()];
+        {
+            let mut rt = engine.runtime.lock().unwrap();
+            unsafe { rt.process(&[], &op, 8) };
+        }
+        assert!(out[0].iter().all(|&v| v == 0.0), "an unwritten source copy must overwrite the output with silence");
+    }
+
+    #[test]
+    fn a_self_connection_is_ignored_and_never_feeds_back_between_callbacks() {
+        let mut engine = Engine::new();
+        let seen = Arc::new(Seen::default());
+        let cell = probe_cell(1, 2.0, Vec::new(), &seen);
+        let mut g = GraphDesc::default();
+        g.nodes = vec![
+            nd(NodeCell::new(0, None), StepKind::AudioIn, 0, 0),
+            nd(cell, StepKind::Proc, 1, 1),
+            nd(NodeCell::new(2, None), StepKind::AudioOut, 0, 0),
+        ];
+        g.conns = vec![(0, 0, 1, 0), (1, 0, 1, 0), (1, 0, 2, 0)];
+        engine.set_plan(Plan::build(&g, 16, 1, 1));
+        for _ in 0..2 {
+            let out = render(&engine, &[vec![0.25; 8]], 1, 8);
+            assert!(out[0].iter().all(|&v| (v - 0.5).abs() < 1e-6), "{:?}", out[0]);
+        }
+    }
+
+    #[test]
+    fn processors_with_no_connected_inputs_emit_sound_and_idle_outputs_are_silenced() {
+        let cell = NodeCell::new(1, Some(Box::new(ConstProc(0.5))));
+        let mut g = GraphDesc::default();
+        g.nodes = vec![
+            nd(cell, StepKind::Proc, 1, 1),
+            nd(NodeCell::new(2, None), StepKind::AudioOut, 0, 0),
+        ];
+        g.conns = vec![(1, 0, 2, 0)];
+        let mut engine = Engine::new();
+        engine.set_plan(Plan::build(&g, 8, 0, 2));
+        let mut out = vec![vec![1.0f32; 8], vec![1.0f32; 8]];
+        let op: Vec<*mut f32> = out.iter_mut().map(|v| v.as_mut_ptr()).collect();
+        {
+            let mut rt = engine.runtime.lock().unwrap();
+            unsafe { rt.process(&[], &op, 8) };
+        }
+        assert!(out[0].iter().all(|&v| v == 0.5));
+        assert!(out[1].iter().all(|&v| v == 0.0), "a disconnected output channel must not keep stale samples");
+    }
+
+    #[test]
+    fn missing_device_input_pointers_are_treated_as_silence() {
+        let mut engine = Engine::new();
+        let seen = Arc::new(Seen::default());
+        let cell = probe_cell(1, 2.0, Vec::new(), &seen);
+        let mut g = GraphDesc::default();
+        g.nodes = vec![
+            nd(NodeCell::new(0, None), StepKind::AudioIn, 0, 0),
+            nd(cell, StepKind::Proc, 1, 1),
+            nd(NodeCell::new(2, None), StepKind::AudioOut, 0, 0),
+        ];
+        g.conns = vec![(0, 0, 1, 0), (1, 0, 2, 0)];
+        engine.set_plan(Plan::build(&g, 8, 1, 1));
+        let mut out = vec![vec![1.0f32; 8]];
+        let ips = [std::ptr::null::<f32>()];
+        let op = [out[0].as_mut_ptr()];
+        {
+            let mut rt = engine.runtime.lock().unwrap();
+            unsafe { rt.process(&ips, &op, 8) };
+        }
+        assert!(out[0].iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn midi_status_and_channel_filters_match_the_mapping_contract() {
+        let mut engine = Engine::new();
+        let seen = Arc::new(Seen::default());
+        let cell = probe_cell(2, 1.0, Vec::new(), &seen);
+        let mut g = GraphDesc::default();
+        g.nodes = vec![nd(NodeCell::new(1, None), StepKind::MidiIn, 0, 0), nd(cell, StepKind::Proc, 0, 0)];
+        g.conns = vec![(1, MIDI_PIN, 2, MIDI_PIN)];
+        g.midi_maps = vec![
+            MidiMap { node: 2, param: 5, cc: 7, channel: 0, latch: false, lower: 0.0, upper: 1.0 },
+            MidiMap { node: 2, param: 6, cc: 20, channel: 2, latch: false, lower: 0.0, upper: 1.0 },
+            MidiMap { node: 2, param: 8, cc: 60, channel: 0, latch: false, lower: 0.0, upper: 1.0 },
+        ];
+        engine.set_plan(Plan::build(&g, 16, 0, 0));
+
+        // A note-on is not a control change, even when its note number matches a mapped CC.
+        send_midi(&engine, &[[0x90, 60, 100]]);
+        render(&engine, &[], 0, 8);
+        assert_eq!(seen.last_param(8), None);
+
+        // Channel 0 (Omni) maps every channel.
+        send_midi(&engine, &[[0xB5, 7, 127]]);
+        render(&engine, &[], 0, 8);
+        assert_eq!(seen.last_param(5), Some(1.0));
+
+        // Channel 2 rejects a channel-1 CC and accepts a channel-2 CC.
+        send_midi(&engine, &[[0xB0, 20, 127]]);
+        render(&engine, &[], 0, 8);
+        assert_eq!(seen.last_param(6), None);
+        send_midi(&engine, &[[0xB1, 20, 64]]);
+        render(&engine, &[], 0, 8);
+        assert!((seen.last_param(6).unwrap() - 64.0 / 127.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn bypass_mapping_switches_only_above_half() {
+        let mut engine = Engine::new();
+        let seen = Arc::new(Seen::default());
+        let cell = probe_cell(2, 1.0, Vec::new(), &seen);
+        let mut g = GraphDesc::default();
+        g.nodes = vec![nd(NodeCell::new(1, None), StepKind::MidiIn, 0, 0), nd(cell.clone(), StepKind::Proc, 0, 0)];
+        g.conns = vec![(1, MIDI_PIN, 2, MIDI_PIN)];
+        g.midi_maps = vec![
+            MidiMap { node: 2, param: -1, cc: 1, channel: 0, latch: false, lower: 0.0, upper: 1.0 },
+            MidiMap { node: 2, param: -1, cc: 2, channel: 0, latch: false, lower: 0.5, upper: 0.5 },
+        ];
+        engine.set_plan(Plan::build(&g, 16, 0, 0));
+
+        send_midi(&engine, &[[0xB0, 2, 100]]); // maps to exactly 0.5
+        render(&engine, &[], 0, 8);
+        assert!(!cell.bypass.load(Ordering::Relaxed), "0.5 does not bypass");
+        send_midi(&engine, &[[0xB0, 1, 127]]);
+        render(&engine, &[], 0, 8);
+        assert!(cell.bypass.load(Ordering::Relaxed));
+        send_midi(&engine, &[[0xB0, 1, 0]]);
+        render(&engine, &[], 0, 8);
+        assert!(!cell.bypass.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn test_tone_writes_a_440_hz_sine_onto_each_output_for_the_remaining_samples() {
+        let sr = 48000.0;
+        let step = std::f64::consts::TAU * 440.0 / sr;
+        let mut out_a = vec![1.0f32; 6];
+        let mut out_b = vec![0.0f32; 6];
+        let left = std::sync::atomic::AtomicU32::new(3);
+        let mut phase = 0.0;
+        let ops = [out_a.as_mut_ptr(), out_b.as_mut_ptr()];
+        mix_test_tone(&ops, 6, &mut phase, &left, sr);
+        assert_eq!(left.load(Ordering::Relaxed), 0);
+        for i in 0..3 {
+            let s = (step * i as f64).sin() as f32 * 0.2;
+            assert!((out_a[i] - (1.0 + s)).abs() < 1e-6, "sample {i}");
+            assert!((out_b[i] - s).abs() < 1e-6, "sample {i}");
+        }
+        assert!(out_a[3..].iter().all(|&v| v == 1.0));
+        assert!(out_b[3..].iter().all(|&v| v == 0.0));
+        assert!((phase - step * 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_tone_phase_wraps_only_above_sixty_four_cycles_and_zero_frames_do_nothing() {
+        let inf = f64::INFINITY; // zero phase step isolates the wrap logic
+        let threshold = std::f64::consts::TAU * 64.0;
+        let out = [std::ptr::null_mut::<f32>(); 1];
+        let left = std::sync::atomic::AtomicU32::new(1);
+
+        let mut phase = std::f64::consts::TAU * 100.0;
+        let left_zero = std::sync::atomic::AtomicU32::new(4);
+        mix_test_tone(&out[..0], 0, &mut phase, &left_zero, inf);
+        assert_eq!(phase, std::f64::consts::TAU * 100.0);
+        assert_eq!(left_zero.load(Ordering::Relaxed), 4);
+        let mut zero_frame_out = vec![0.0f32; 2];
+        let zero_ops = [zero_frame_out.as_mut_ptr()];
+        mix_test_tone(&zero_ops, 0, &mut phase, &left_zero, inf);
+        assert_eq!(phase, std::f64::consts::TAU * 100.0);
+        assert_eq!(left_zero.load(Ordering::Relaxed), 4);
+
+        let mut phase = threshold;
+        let mut buf = [0.0f32; 2];
+        let ops = [buf.as_mut_ptr()];
+        left.store(1, Ordering::Relaxed);
+        mix_test_tone(&ops, 1, &mut phase, &left, inf);
+        assert_eq!(phase, threshold);
+
+        let mut phase = threshold + 1.0;
+        left.store(1, Ordering::Relaxed);
+        mix_test_tone(&ops, 0, &mut phase, &left, inf);
+        assert_eq!(phase, threshold + 1.0);
+        mix_test_tone(&ops, 1, &mut phase, &left, inf);
+        assert!((phase - 1.0).abs() < 1e-9, "phase was {phase}");
+
+        let mut phase = 10.0;
+        left.store(1, Ordering::Relaxed);
+        mix_test_tone(&ops, 1, &mut phase, &left, inf);
+        assert_eq!(phase, 10.0);
+    }
+
+    #[test]
+    fn callbacks_disable_denormal_arithmetic_even_when_repeated() {
+        let engine = Engine::new();
+        let _ = render(&engine, &[], 0, 8);
+        let _ = render(&engine, &[], 0, 8);
+        let tiny = std::hint::black_box(f32::from_bits(1));
+        let one = std::hint::black_box(1.0f32);
+        assert_eq!(tiny * one, 0.0, "denormal results should flush to zero inside the audio thread");
+    }
+
+    #[test]
+    fn engine_accessors_follow_device_info_and_close_clears_it() {
+        let mut engine = Engine::new();
+        assert!(!engine.running);
+        engine.running = true;
+        engine.shared.cpu.store(0.5f32.to_bits(), Ordering::Relaxed);
+        engine.info = Some(DeviceInfo { sample_rate: 48000.0, block: 128, active_ins: vec![0, 1], active_outs: vec![0], ..Default::default() });
+        assert_eq!((engine.sample_rate(), engine.block(), engine.active_ins(), engine.active_outs()), (48000.0, 128, 2, 1));
+        assert_eq!(engine.cpu(), 0.5);
+        engine.stop();
+        assert!(!engine.running);
+        assert_eq!(engine.cpu(), 0.0);
+        assert!(engine.info.is_some(), "stop leaves the device info available");
+        engine.running = true;
+        engine.shared.cpu.store(0.25f32.to_bits(), Ordering::Relaxed);
+        engine.close();
+        assert!(!engine.running);
+        assert_eq!(engine.cpu(), 0.0);
+        assert!(engine.info.is_none());
+        assert!(engine.start().is_err());
+    }
+
+    #[test]
+    fn opening_a_mixed_route_with_a_missing_asio_driver_reports_the_driver_error() {
+        let mut cfg = AudioConfig::default();
+        cfg.backend = "Windows Audio".into();
+        cfg.input_backend = "ASIO".into();
+        cfg.input_device = "no-such-asio-driver-xyz".into();
+        cfg.device = "no-such-windows-output-xyz".into();
+        let mut engine = Engine::new();
+        let err = engine.open(&cfg, 0).expect_err("the ASIO driver does not exist");
+        assert!(err.contains("ASIO driver") && err.contains("no-such-asio-driver-xyz"), "unexpected error: {err}");
+        assert!(engine.info.is_none() && engine.device.is_none());
+
+        // A playback mixed route fails on the ASIO side too.
+        cfg.backend = "ASIO".into();
+        cfg.input_backend = "Windows Audio".into();
+        cfg.device = "no-such-asio-driver-xyz".into();
+        cfg.input_device = "no-such-windows-input-xyz".into();
+        let err = engine.open(&cfg, 0).expect_err("the ASIO driver does not exist");
+        assert!(err.contains("ASIO driver") && err.contains("no-such-asio-driver-xyz"), "unexpected error: {err}");
     }
 }
