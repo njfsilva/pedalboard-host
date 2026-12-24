@@ -23,4 +23,4 @@ examine_globs = [
 ]
 minimum_test_timeout = 120.0
 # Unrelated UI ticker timing test outside the gate; skip it so parallel mutation shards don't flake.
-additional_cargo_test_args = ["--skip", "plugins::editor::tests::ticks_arrive_every_period_and_never_pile_up"]
+additional_cargo_test_args = ["--", "--skip", "plugins::editor::tests::ticks_arrive_every_period_and_never_pile_up"]
