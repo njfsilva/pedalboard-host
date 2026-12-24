@@ -290,4 +290,129 @@ mod tests {
         assert_eq!(Mappings::from_xml(&fs::read_to_string(original.join("AppMappings.xml")).unwrap()).unwrap(), start);
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn trigger_labels_name_keys_midi_channels_and_osc_parameters() {
+        assert_eq!(Trigger::Key("ctrl + S".into()).label(), "ctrl + S");
+        assert_eq!(Trigger::Midi { cc: 74, channel: 0 }.label(), "MIDI CC: 74");
+        assert_eq!(Trigger::Midi { cc: 74, channel: 3 }.label(), "MIDI CC: 74 (ch 3)");
+        assert_eq!(Trigger::Osc { address: "/pad".into(), parameter: 0 }.label(), "/pad");
+        assert_eq!(Trigger::Osc { address: "/pad".into(), parameter: 2 }.label(), "/pad [2]");
+    }
+
+    #[test]
+    fn assigning_shortcuts_moves_a_key_and_keeps_one_entry_per_shortcut() {
+        let mut maps = Mappings::default();
+        // A command can have more than one key, and a new key doesn't remove the old one.
+        maps.assign(Cmd::Save, Trigger::Key("ctrl + alt + S".into()));
+        assert_eq!(maps.menu_keys(Cmd::Save), "ctrl + S, ctrl + alt + S");
+        // Assigning a key already used by another command moves it.
+        maps.assign(Cmd::About, Trigger::Key("ctrl + alt + S".into()));
+        assert_eq!(maps.menu_keys(Cmd::Save), "ctrl + S");
+        assert_eq!(maps.menu_keys(Cmd::About), "ctrl + alt + S");
+        // Assigning the same shortcut again doesn't add a duplicate row.
+        maps.assign(Cmd::About, Trigger::Key("ctrl + alt + S".into()));
+        assert_eq!(maps.menu_keys(Cmd::About), "ctrl + alt + S");
+        // MIDI triggers don't replace key shortcuts, and identical MIDI triggers are stored once.
+        maps.assign(Cmd::PlayPause, Trigger::Midi { cc: 5, channel: 0 });
+        maps.assign(Cmd::PlayPause, Trigger::Midi { cc: 5, channel: 0 });
+        assert_eq!(maps.menu_keys(Cmd::PlayPause), "spacebar");
+        let now = Instant::now();
+        let mut hits = Vec::new();
+        maps.midi(5, 0, 127, now, &mut hits);
+        assert_eq!(hits, vec![Cmd::PlayPause]);
+        // The same OSC trigger stored twice would fire twice in one message.
+        maps.assign(Cmd::TapTempo, Trigger::Osc { address: "/x".into(), parameter: 1 });
+        maps.assign(Cmd::TapTempo, Trigger::Osc { address: "/x".into(), parameter: 1 });
+        let mut hits = Vec::new();
+        maps.osc("/x", &[Arg::F(0.0), Arg::F(1.0)], now, &mut hits);
+        assert_eq!(hits, vec![Cmd::TimedTap(now)]);
+    }
+
+    #[test]
+    fn xml_restores_valid_mappings_and_ignores_invalid_ones() {
+        let xml = r#"<Pedalboard2AppMappings>
+            <KEYMAPPINGS basedOnDefaults="1">
+                <UNMAPPING commandId="1" key="ctrl + N"/>
+                <UNMAPPING commandId="8" key="delete"/>
+                <MAPPING commandId="21" key="   "/>
+                <MAPPING commandId="15" key="Ctrl + Shift + A"/>
+                <UNMAPPING commandId="15" key="ctrl + shift + a"/>
+            </KEYMAPPINGS>
+            <MidiMappings>
+                <MidiAppMapping cc="127" channel="16" commandId="18"/>
+                <MidiAppMapping cc="64" channel="0" commandId="18"/>
+                <MidiAppMapping cc="64" channel="16" commandId="18"/>
+                <MidiAppMapping cc="128" channel="0" commandId="18"/>
+                <MidiAppMapping cc="1" channel="17" commandId="18"/>
+                <MidiAppMapping commandId="18"/>
+                <MidiAppMapping cc="1" channel="0" commandId="9999"/>
+            </MidiMappings>
+            <OscMappings>
+                <OscAppMapping address="/pad" parameterIndex="2" commandId="20"/>
+                <OscAppMapping address="/pad" parameterIndex="-1" commandId="20"/>
+            </OscMappings>
+        </Pedalboard2AppMappings>"#;
+        let maps = Mappings::from_xml(xml).unwrap();
+        assert_eq!(maps.menu_keys(Cmd::New), "");
+        assert_eq!(maps.menu_keys(Cmd::DeleteConnections), "backspace");
+        assert_eq!(maps.menu_keys(Cmd::PlayPause), "spacebar");
+        assert_eq!(maps.menu_keys(Cmd::UserPresets), "");
+        assert!(!maps.keys().any(|(cmd, _)| cmd == Cmd::UserPresets));
+        assert_eq!(maps.menu_keys(Cmd::About), "");
+        assert_eq!(Mappings::from_xml(&maps.xml()).unwrap(), maps);
+
+        let now = Instant::now();
+        let mut hits = Vec::new();
+        maps.midi(127, 16, 65, now, &mut hits);
+        maps.midi(127, 1, 65, now, &mut hits);
+        maps.midi(128, 0, 65, now, &mut hits);
+        maps.midi(1, 17, 65, now, &mut hits);
+        maps.midi(1, 0, 65, now, &mut hits);
+        maps.midi(64, 16, 65, now, &mut hits);
+        assert_eq!(hits, vec![Cmd::PlayPause, Cmd::PlayPause]);
+
+        let mut hits = Vec::new();
+        maps.osc("/pad", &[Arg::F(0.0), Arg::F(0.0), Arg::F(0.5)], now, &mut hits);
+        maps.osc("/pad", &[Arg::F(0.0), Arg::F(0.0), Arg::F(0.51)], now, &mut hits);
+        assert_eq!(hits, vec![Cmd::TimedTap(now)]);
+    }
+
+    #[test]
+    fn xml_without_defaults_starts_empty_and_wrong_documents_are_rejected() {
+        let xml = r#"<Pedalboard2AppMappings>
+            <KEYMAPPINGS basedOnDefaults="0"><MAPPING commandId="1" key="ctrl + N"/></KEYMAPPINGS>
+        </Pedalboard2AppMappings>"#;
+        let maps = Mappings::from_xml(xml).unwrap();
+        assert_eq!(maps.menu_keys(Cmd::New), "ctrl + N");
+        assert_eq!(maps.menu_keys(Cmd::Save), "");
+        assert_eq!(maps.menu_keys(Cmd::PlayPause), "");
+        assert!(Mappings::from_xml("<Other/>").is_err());
+        assert!(Mappings::from_xml("<Pedalboard2AppMappings>").is_err());
+    }
+
+    #[test]
+    fn load_reports_unreadable_or_invalid_files_and_save_replaces_the_file() {
+        let root = std::env::temp_dir().join(format!("pedalhost-mappings-io-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("PedalboardHost");
+        let original = root.join("Pedalboard2");
+        Mappings::default().save(&original).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(dir.join("AppMappings.xml")).unwrap();
+        assert!(Mappings::load(&dir, &[]).is_err());
+        fs::remove_dir(dir.join("AppMappings.xml")).unwrap();
+        fs::write(dir.join("AppMappings.xml"), "<Wrong/>").unwrap();
+        assert!(Mappings::load(&dir, &[]).is_err());
+        fs::remove_file(dir.join("AppMappings.xml")).unwrap();
+
+        let mut maps = Mappings::default();
+        maps.assign(Cmd::EventLog, Trigger::Key("F11".into()));
+        maps.save(&dir).unwrap();
+        assert_eq!(Mappings::load(&dir, &[]).unwrap(), maps);
+        let text = fs::read_to_string(dir.join("AppMappings.xml")).unwrap();
+        assert!(text.contains("<Pedalboard2AppMappings"));
+        assert!(fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+        fs::remove_dir_all(root).unwrap();
+    }
 }

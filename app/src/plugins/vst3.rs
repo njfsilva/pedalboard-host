@@ -40,6 +40,16 @@ fn binary_path(path: &Path) -> PathBuf {
         .unwrap_or(inner)
 }
 
+#[mutants::skip] // calls the optional InitDll export of a loaded plugin DLL
+unsafe fn init_plugin(lib: &libloading::os::windows::Library) -> Result<(), String> {
+    if let Ok(init) = lib.get::<unsafe extern "system" fn() -> bool>(b"InitDll\0") {
+        if !init() {
+            return Err("The plugin failed to initialise.".into());
+        }
+    }
+    Ok(())
+}
+
 /// Loads a module once and keeps it for the life of the program (modules are never unloaded,
 /// as on the VST2 side), returning a new reference to its factory.
 fn factory(path: &Path) -> Result<Com<FactoryVtbl>, String> {
@@ -55,11 +65,7 @@ fn factory(path: &Path) -> Result<Com<FactoryVtbl>, String> {
     unsafe {
         use libloading::os::windows::{Library, LOAD_WITH_ALTERED_SEARCH_PATH};
         let lib = Library::load_with_flags(&bin, LOAD_WITH_ALTERED_SEARCH_PATH).map_err(|e| format!("Could not load the plugin: {e}"))?;
-        if let Ok(init) = lib.get::<unsafe extern "system" fn() -> bool>(b"InitDll\0") {
-            if !init() {
-                return Err("The plugin failed to initialise.".into());
-            }
-        }
+        init_plugin(&lib)?;
         let get = *lib
             .get::<unsafe extern "system" fn() -> *mut c_void>(b"GetPluginFactory\0")
             .map_err(|_| "This file is not a VST3 plugin.".to_string())?;
@@ -82,6 +88,19 @@ struct ClassEntry {
     sub: String,
     vendor: String,
     version: String,
+}
+
+fn is_audio_class(c: &ClassEntry) -> bool {
+    c.category == AUDIO_CLASS
+}
+
+/// The class matching `want`, or the only audio class when there is just one.
+fn select_class<'a>(audio: &'a [ClassEntry], want: Option<Tuid>) -> Option<&'a ClassEntry> {
+    audio.iter().find(|c| Some(c.cid) == want).or(if audio.len() == 1 { audio.first() } else { None })
+}
+
+fn check_sample_size(res: TResult) -> Result<(), String> {
+    if res != OK { Err("The plugin can't process 32-bit audio.".into()) } else { Ok(()) }
 }
 
 unsafe fn classes(f: &Com<FactoryVtbl>) -> Vec<ClassEntry> {
@@ -343,10 +362,7 @@ pub fn scan(path: &Path) -> Result<Vec<PluginInfo>, String> {
         CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         let f = factory(path)?;
         let mut out = Vec::new();
-        for c in classes(&f) {
-            if c.category != AUDIO_CLASS {
-                continue;
-            }
+        for c in classes(&f).into_iter().filter(|c| is_audio_class(c)) {
             // Channel counts need a live instance; one that refuses is listed as stereo.
             let (ins, outs) = match Instance::create(&f, &c.cid) {
                 Ok(inst) => {
@@ -379,18 +395,13 @@ pub fn scan(path: &Path) -> Result<Vec<PluginInfo>, String> {
 pub fn load(info: &PluginInfo, sample_rate: f64, block: usize) -> Result<Loaded, String> {
     let f = factory(Path::new(&info.file))?;
     unsafe {
-        let list = classes(&f);
-        let audio: Vec<&ClassEntry> = list.iter().filter(|c| c.category == AUDIO_CLASS).collect();
+        let audio: Vec<ClassEntry> = classes(&f).into_iter().filter(|c| is_audio_class(c)).collect();
         let want = parse_hex(&info.uid);
-        let class = audio
-            .iter()
-            .find(|c| Some(c.cid) == want)
-            .or(if audio.len() == 1 { audio.first() } else { None })
+        let class = select_class(&audio, want)
             .ok_or_else(|| format!("{} was not found in {}.", info.name, super::file_name(&info.file)))?;
         let mut inst = Instance::create(&f, &class.cid)?;
-        if (inst.processor.vt().can_process_sample_size)(inst.processor.ptr(), SAMPLE_32) != OK {
-            return Err("The plugin can't process 32-bit audio.".into());
-        }
+        let sample_size = (inst.processor.vt().can_process_sample_size)(inst.processor.ptr(), SAMPLE_32);
+        check_sample_size(sample_size)?;
         inst.attach_controller(&f);
         let (in_ch, out_ch) = inst.setup_buses();
         let in_names = inst.bus_names(DIR_IN);
@@ -421,6 +432,7 @@ pub fn load(info: &PluginInfo, sample_rate: f64, block: usize) -> Result<Loaded,
 mod tests {
     use super::*;
     use crate::engine::{ProcessArgs, Transport};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE};
 
@@ -428,6 +440,203 @@ mod tests {
     fn vst3_bus_names_expand_to_one_label_per_channel() {
         let names = bus_channel_names(&[("Input".into(), 2), ("Sidechain".into(), 1), ("".into(), 2)]);
         assert_eq!(names, vec!["Input 1", "Input 2", "Sidechain", "", ""]);
+        assert!(bus_channel_names(&[]).is_empty());
+        assert_eq!(
+            bus_channel_names(&[("Out".into(), 3), ("".into(), 1), ("Mono".into(), 0)]),
+            vec!["Out 1", "Out 2", "Out 3", ""]
+        );
+    }
+
+    static NEXT_TMP: AtomicUsize = AtomicUsize::new(0);
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "pedalhost-vst3-test-{}-{}-{tag}",
+            std::process::id(),
+            NEXT_TMP.fetch_add(1, Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn binary_path_finds_files_and_bundle_binaries() {
+        let root = tmp_dir("binary-path");
+        let plain = root.join("Plain.vst3");
+        std::fs::write(&plain, b"").unwrap();
+        assert_eq!(binary_path(&plain), plain);
+        let missing = root.join("Missing.vst3");
+        assert_eq!(binary_path(&missing), missing);
+
+        let good = root.join("Good.vst3");
+        let good_win = good.join("Contents").join("x86_64-win");
+        std::fs::create_dir_all(&good_win).unwrap();
+        std::fs::write(good_win.join("Good.vst3"), b"").unwrap();
+        assert_eq!(binary_path(&good), good_win.join("Good.vst3"));
+
+        let upper = root.join("Upper.vst3");
+        let upper_win = upper.join("Contents").join("x86_64-win");
+        std::fs::create_dir_all(&upper_win).unwrap();
+        std::fs::write(upper_win.join("readme.txt"), b"").unwrap();
+        std::fs::write(upper_win.join("Plugin.VST3"), b"").unwrap();
+        assert_eq!(binary_path(&upper), upper_win.join("Plugin.VST3"));
+
+        // A directory or a non-VST3 file in the bundle isn't chosen as the binary.
+        let wrong = root.join("Wrong.vst3");
+        let wrong_win = wrong.join("Contents").join("x86_64-win");
+        std::fs::create_dir_all(wrong_win.join("Fake.vst3")).unwrap();
+        std::fs::write(wrong_win.join("readme.txt"), b"").unwrap();
+        assert_eq!(binary_path(&wrong), wrong_win.join("Wrong.vst3"));
+
+        let empty = root.join("Empty.vst3");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(binary_path(&empty), empty.join("Contents").join("x86_64-win").join("Empty.vst3"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn factory_scan_and_load_report_missing_or_invalid_plugin_files() {
+        let root = tmp_dir("errors");
+        let missing = root.join("Missing.vst3");
+        let err = match factory(&missing) {
+            Err(e) => e,
+            Ok(_) => panic!("factory accepted a missing file"),
+        };
+        assert!(err.contains("Could not locate file"), "{err}");
+        let bad = root.join("Bad.vst3");
+        std::fs::write(&bad, b"not a plugin").unwrap();
+        let err = match factory(&bad) {
+            Err(e) => e,
+            Ok(_) => panic!("factory loaded junk"),
+        };
+        assert!(err.contains("Could not load the plugin"), "{err}");
+        assert!(scan(&missing).is_err());
+        assert!(scan(&bad).is_err());
+        let info = PluginInfo { name: "Missing".into(), file: missing.to_string_lossy().into_owned(), ..Default::default() };
+        let err = match load(&info, 48000.0, 128) {
+            Err(e) => e,
+            Ok(_) => panic!("load accepted a missing file"),
+        };
+        assert!(err.contains("Could not locate file"), "{err}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn audio_classes_are_selected_by_id_or_when_only_one_exists() {
+        let audio = ClassEntry { cid: [1; 16], category: AUDIO_CLASS.into(), name: "A".into(), ..Default::default() };
+        let other = ClassEntry { cid: [2; 16], category: "Component Controller Class".into(), ..Default::default() };
+        assert!(is_audio_class(&audio));
+        assert!(!is_audio_class(&other));
+        let b = ClassEntry { cid: [2; 16], category: AUDIO_CLASS.into(), name: "B".into(), ..Default::default() };
+        let pair = [audio, b];
+        assert_eq!(select_class(&pair, Some([2; 16])).map(|c| c.name.as_str()), Some("B"));
+        assert_eq!(select_class(&pair, Some([1; 16])).map(|c| c.name.as_str()), Some("A"));
+        assert!(select_class(&pair, Some([3; 16])).is_none());
+        assert!(select_class(&pair, None).is_none());
+        let single = [ClassEntry { cid: [1; 16], category: AUDIO_CLASS.into(), name: "Only".into(), ..Default::default() }];
+        assert_eq!(select_class(&single, Some([9; 16])).map(|c| c.name.as_str()), Some("Only"));
+        assert_eq!(select_class(&single, None).map(|c| c.name.as_str()), Some("Only"));
+        assert!(select_class(&[], Some([1; 16])).is_none());
+    }
+
+    #[test]
+    fn sample_size_check_accepts_ok_and_reports_other_codes() {
+        assert_eq!(check_sample_size(OK), Ok(()));
+        let message = "The plugin can't process 32-bit audio.";
+        assert_eq!(check_sample_size(1), Err(message.into()));
+        assert_eq!(check_sample_size(0x8000_4001u32 as i32), Err(message.into()));
+    }
+
+    static COMPONENT_TERMINATED: AtomicUsize = AtomicUsize::new(0);
+    static COMPONENT_RELEASED: AtomicUsize = AtomicUsize::new(0);
+    static PROCESSOR_RELEASED: AtomicUsize = AtomicUsize::new(0);
+    static HANDLER_RELEASED: AtomicUsize = AtomicUsize::new(0);
+
+    #[repr(C)]
+    struct FakeCom {
+        vtbl: *const c_void,
+    }
+
+    unsafe extern "system" fn comp_qi(_: *mut c_void, _: *const Tuid, out: *mut *mut c_void) -> TResult {
+        if !out.is_null() {
+            *out = null_mut();
+        }
+        NO_INTERFACE
+    }
+    unsafe extern "system" fn comp_add_ref(_: *mut c_void) -> u32 { 2 }
+    unsafe extern "system" fn comp_release(_: *mut c_void) -> u32 {
+        COMPONENT_RELEASED.fetch_add(1, Relaxed);
+        0
+    }
+    unsafe extern "system" fn comp_terminate(_: *mut c_void) -> TResult {
+        COMPONENT_TERMINATED.fetch_add(1, Relaxed);
+        OK
+    }
+    unsafe extern "system" fn comp_void2(_: *mut c_void, _: *mut c_void) -> TResult { OK }
+    unsafe extern "system" fn comp_tuid(_: *mut c_void, _: *mut Tuid) -> TResult { OK }
+    unsafe extern "system" fn comp_i32(_: *mut c_void, _: i32) -> TResult { OK }
+    unsafe extern "system" fn comp_count(_: *mut c_void, _: i32, _: i32) -> i32 { 0 }
+    unsafe extern "system" fn comp_businfo(_: *mut c_void, _: i32, _: i32, _: i32, _: *mut BusInfo) -> TResult { OK }
+    unsafe extern "system" fn comp_three(_: *mut c_void, _: *mut c_void, _: *mut c_void) -> TResult { OK }
+    unsafe extern "system" fn comp_activate(_: *mut c_void, _: i32, _: i32, _: i32, _: u8) -> TResult { OK }
+    unsafe extern "system" fn comp_u8(_: *mut c_void, _: u8) -> TResult { OK }
+    unsafe extern "system" fn unknown_qi(_: *mut c_void, _: *const Tuid, _: *mut *mut c_void) -> TResult { NO_INTERFACE }
+    unsafe extern "system" fn unknown_add_ref(_: *mut c_void) -> u32 { 2 }
+    unsafe extern "system" fn processor_release(_: *mut c_void) -> u32 {
+        PROCESSOR_RELEASED.fetch_add(1, Relaxed);
+        0
+    }
+    unsafe extern "system" fn handler_release(_: *mut c_void) -> u32 {
+        HANDLER_RELEASED.fetch_add(1, Relaxed);
+        0
+    }
+
+    static COMPONENT_VTBL: ComponentVtbl = ComponentVtbl {
+        query_interface: comp_qi,
+        add_ref: comp_add_ref,
+        release: comp_release,
+        initialize: comp_void2,
+        terminate: comp_terminate,
+        get_controller_class_id: comp_tuid,
+        set_io_mode: comp_i32,
+        get_bus_count: comp_count,
+        get_bus_info: comp_businfo,
+        get_routing_info: comp_three,
+        activate_bus: comp_activate,
+        set_active: comp_u8,
+        set_state: comp_void2,
+        get_state: comp_void2,
+    };
+    static PROCESSOR_VTBL: UnknownVtbl =
+        UnknownVtbl { query_interface: unknown_qi, add_ref: unknown_add_ref, release: processor_release };
+    static HANDLER_VTBL: UnknownVtbl =
+        UnknownVtbl { query_interface: unknown_qi, add_ref: unknown_add_ref, release: handler_release };
+
+    #[test]
+    fn instance_drop_terminates_releases_and_disconnects_its_objects() {
+        COMPONENT_TERMINATED.store(0, Relaxed);
+        COMPONENT_RELEASED.store(0, Relaxed);
+        PROCESSOR_RELEASED.store(0, Relaxed);
+        HANDLER_RELEASED.store(0, Relaxed);
+        let comp = FakeCom { vtbl: &COMPONENT_VTBL as *const ComponentVtbl as *const c_void };
+        let proc = FakeCom { vtbl: &PROCESSOR_VTBL as *const UnknownVtbl as *const c_void };
+        let handler = FakeCom { vtbl: &HANDLER_VTBL as *const UnknownVtbl as *const c_void };
+        let instance = Instance {
+            component: unsafe { Com::from_raw(&comp as *const FakeCom as *mut c_void) }.unwrap(),
+            processor: unsafe { Com::from_raw(&proc as *const FakeCom as *mut c_void) }.unwrap(),
+            controller: None,
+            separate: false,
+            links: None,
+            handler: &handler as *const FakeCom as *mut c_void,
+            active: AtomicBool::new(false),
+            latency_samples: AtomicU32::new(0),
+        };
+        drop(instance);
+        assert_eq!(COMPONENT_TERMINATED.load(Relaxed), 1);
+        assert_eq!(COMPONENT_RELEASED.load(Relaxed), 1);
+        assert_eq!(PROCESSOR_RELEASED.load(Relaxed), 1);
+        assert_eq!(HANDLER_RELEASED.load(Relaxed), 1);
     }
 
     #[test]
