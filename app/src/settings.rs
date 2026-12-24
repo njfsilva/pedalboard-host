@@ -404,10 +404,24 @@ mod tests {
         assert_eq!(Settings::load(), expected);
     }
 
-    #[test]
-    fn recent_sounds_globals_publish_remember_and_take_once() {
+    struct RecentReset;
+
+    impl Drop for RecentReset {
+        fn drop(&mut self) {
+            publish_recent(&[]);
+            let _ = take_recent();
+        }
+    }
+
+    fn reset_recent() -> RecentReset {
         publish_recent(&[]);
         let _ = take_recent();
+        RecentReset
+    }
+
+    #[test]
+    fn recent_sounds_globals_publish_remember_and_take_once() {
+        let _reset = reset_recent();
         assert!(recent_sounds().is_empty());
         assert_eq!(take_recent(), None, "nothing is pending after a clean reset");
 

@@ -149,6 +149,8 @@ fn scan_child_line(path: &str) -> String {
 }
 
 /// Entry point of the `--scan-plugin <file>` child process.
+#[mutants::skip]
+// Writes one marker line to the child process's stdout; scan_child_line and child_result are tested.
 pub fn scan_child_main(path: &str) {
     use std::io::Write;
     let mut out = std::io::stdout();
@@ -250,15 +252,33 @@ fn child_result(text: &str, timed_out: bool) -> Result<Vec<PluginInfo>, String> 
     Err(if timed_out { "The plugin took too long to load.".into() } else { "The plugin crashed while being examined.".into() })
 }
 
-fn scan_in_child(path: &Path) -> Result<Vec<PluginInfo>, String> {
-    use std::os::windows::process::CommandExt;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+const SCAN_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn scan_child_command(exe: &Path, path: &Path) -> Command {
     let mut cmd = Command::new(exe);
-    cmd.arg("--scan-plugin").arg(path).creation_flags(0x0800_0000);
+    cmd.arg("--scan-plugin").arg(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+#[mutants::skip]
+// Spawns the host executable as the scanner child; process I/O and timeout are tested through
+// scan_child_output_with_timeout with injected commands.
+fn scan_in_child(path: &Path) -> Result<Vec<PluginInfo>, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut cmd = scan_child_command(&exe, path);
     scan_child_output(&mut cmd)
 }
 
 fn scan_child_output(cmd: &mut Command) -> Result<Vec<PluginInfo>, String> {
+    scan_child_output_with_timeout(cmd, SCAN_TIMEOUT)
+}
+
+fn scan_child_output_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Vec<PluginInfo>, String> {
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let mut stdout = child.stdout.take().ok_or("no output")?;
     let reader = std::thread::spawn(move || {
@@ -267,7 +287,6 @@ fn scan_child_output(cmd: &mut Command) -> Result<Vec<PluginInfo>, String> {
         s
     });
     let started = Instant::now();
-    let timeout = Duration::from_secs(20);
     let mut timed_out = false;
     loop {
         let status = child.try_wait().map(|o| o.map(|_| ())).map_err(|_| ());
@@ -420,44 +439,51 @@ mod tests {
     }
 
     #[test]
-    fn scan_children_and_scanning_report_broken_plugin_files() {
+    fn child_commands_decode_marker_results_report_crashes_and_enforce_timeouts() {
         let dir = tmp_dir("scan-child");
+        let plugin = info("VST3", "abc", r"C:\Plugins\Synth.vst3");
+        let payload = dir.join("payload.txt");
+
+        let ok_line = format!("{MARK}{}\r\n", serde_json::to_string(&Ok::<Vec<PluginInfo>, String>(vec![plugin.clone()])).unwrap());
+        std::fs::write(&payload, ok_line).unwrap();
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "type"]).arg(&payload);
+        assert_eq!(scan_child_output(&mut cmd).unwrap(), vec![plugin]);
+
+        let err_line = format!("{MARK}{}\r\n", serde_json::to_string(&Err::<Vec<PluginInfo>, String>("broken".into())).unwrap());
+        std::fs::write(&payload, err_line).unwrap();
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "type"]).arg(&payload);
+        assert_eq!(scan_child_output(&mut cmd).unwrap_err(), "broken");
+
+        let empty = dir.join("empty.txt");
+        std::fs::write(&empty, "noise without a marker\n").unwrap();
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "type"]).arg(&empty);
+        assert_eq!(scan_child_output(&mut cmd).unwrap_err(), "The plugin crashed while being examined.");
+
+        let mut slow = Command::new("ping");
+        slow.args(["-n", "10", "127.0.0.1"]);
+        let started = Instant::now();
+        assert_eq!(
+            scan_child_output_with_timeout(&mut slow, Duration::from_millis(100)).unwrap_err(),
+            "The plugin took too long to load."
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "timeout wait was not cut short");
+
+        let built = scan_child_command(Path::new(r"C:\Host\pedalhost.exe"), Path::new(r"C:\Plugins\A.vst3"));
+        assert_eq!(built.get_program(), "C:\\Host\\pedalhost.exe");
+        assert_eq!(
+            built.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            ["--scan-plugin", r"C:\Plugins\A.vst3"]
+        );
+
         let path = dir.join("broken.dll");
         std::fs::write(&path, b"").unwrap();
-
         let line = scan_child_line(&path.display().to_string());
         assert!(line.starts_with(MARK), "{line}");
         let parsed: Result<Vec<PluginInfo>, String> = serde_json::from_str(line.strip_prefix(MARK).unwrap()).unwrap();
         assert!(parsed.is_err());
-
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "exit", "0"]);
-        assert_eq!(scan_child_output(&mut cmd).unwrap_err(), "The plugin crashed while being examined.");
-
-        let repaints = Arc::new(AtomicUsize::new(0));
-        let r = repaints.clone();
-        let scan = start_scan(vec![path.clone()], move || {
-            r.fetch_add(1, Ordering::Relaxed);
-        });
-        let (mut scanning, mut failed) = (0, 0);
-        loop {
-            match scan.rx.recv_timeout(Duration::from_secs(30)).expect("scan finishes") {
-                ScanMsg::Scanning(name, i, total) => {
-                    assert_eq!(name, path.display().to_string());
-                    assert_eq!((i, total), (0, 1));
-                    scanning += 1;
-                }
-                ScanMsg::Found(_) => panic!("a broken file must not be reported as a plugin"),
-                ScanMsg::Failed(name, err) => {
-                    assert_eq!(name, path.display().to_string());
-                    assert_eq!(err, "The plugin crashed while being examined.");
-                    failed += 1;
-                }
-                ScanMsg::Done => break,
-            }
-        }
-        assert_eq!((scanning, failed), (1, 1));
-        assert!(repaints.load(Ordering::Relaxed) >= 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

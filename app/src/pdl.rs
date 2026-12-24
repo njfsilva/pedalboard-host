@@ -188,12 +188,13 @@ pub fn b64_decode(text: &str) -> Option<Vec<u8>> {
         acc |= (v as u32) << bits;
         bits += 6;
         while bits >= 8 {
-            out.push(acc as u8);
+            if out.len() < size {
+                out.push(acc as u8);
+            }
             acc >>= 8;
             bits -= 8;
         }
     }
-    out.truncate(size);
     out.resize(size, 0);
     Some(out)
 }

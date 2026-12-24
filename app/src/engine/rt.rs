@@ -108,8 +108,13 @@ mod tests {
 
     #[test]
     fn promoting_and_locking_are_idempotent_and_never_panic() {
-        enter_audio_thread();
-        enter_audio_thread();
+        // Use a throwaway thread so the test runner's own priority is never changed.
+        std::thread::spawn(|| {
+            enter_audio_thread();
+            enter_audio_thread();
+        })
+        .join()
+        .unwrap();
         let data = vec![0.0f32; 4096];
         lock_slice(&data);
         let empty: [f32; 0] = [];
@@ -129,12 +134,28 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn promoting_the_audio_thread_sets_time_critical_priority_once() {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+    fn promoting_the_audio_thread_sets_time_critical_priority_when_the_os_allows_it() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
         assert!(!imp::has_mmcss(std::ptr::null_mut()));
         assert!(imp::has_mmcss(1usize as *mut std::ffi::c_void));
-        enter_audio_thread();
-        enter_audio_thread();
-        assert_eq!(unsafe { GetThreadPriority(GetCurrentThread()) }, THREAD_PRIORITY_TIME_CRITICAL);
+        // Check whether this process is allowed to raise a thread priority at all (restricted job
+        // objects or policies can refuse). Both probes run on throwaway threads that then exit.
+        let allowed = std::thread::spawn(|| {
+            let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+            let got = unsafe { GetThreadPriority(GetCurrentThread()) };
+            ok != 0 && got == THREAD_PRIORITY_TIME_CRITICAL
+        })
+        .join()
+        .unwrap_or(false);
+        let got = std::thread::spawn(|| {
+            enter_audio_thread();
+            enter_audio_thread();
+            unsafe { GetThreadPriority(GetCurrentThread()) }
+        })
+        .join()
+        .unwrap();
+        if allowed {
+            assert_eq!(got, THREAD_PRIORITY_TIME_CRITICAL);
+        }
     }
 }

@@ -8,6 +8,10 @@ $ErrorActionPreference = 'Stop'
 $app = Split-Path -Parent $PSScriptRoot
 $settingsFile = Join-Path $app 'settings.json'
 $hadSettingsFile = Test-Path $settingsFile
+$settingsBackup = if ($hadSettingsFile) { Join-Path $env:TEMP "pedalboard-mutation-settings-$PID.json" } else { $null }
+if ($hadSettingsFile) {
+    Copy-Item -Force $settingsFile $settingsBackup
+}
 Push-Location $app
 try {
     if ($List) {
@@ -38,8 +42,11 @@ try {
         exit 1
     }
 } finally {
-    # A mutant in dir() can make tests using the real settings path write this file.
-    if (-not $hadSettingsFile -and (Test-Path $settingsFile)) {
+    # A mutant in dir() can make tests using the real settings path write or overwrite this file.
+    if ($hadSettingsFile) {
+        Copy-Item -Force $settingsBackup $settingsFile -ErrorAction SilentlyContinue
+        Remove-Item -Force $settingsBackup -ErrorAction SilentlyContinue
+    } elseif (Test-Path $settingsFile) {
         Remove-Item -Force $settingsFile -ErrorAction SilentlyContinue
     }
     Pop-Location
