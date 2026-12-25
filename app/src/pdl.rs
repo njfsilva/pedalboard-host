@@ -179,12 +179,11 @@ pub fn b64_encode(data: &[u8]) -> String {
 }
 
 pub fn b64_decode(text: &str) -> Option<Vec<u8>> {
-    let text = text.trim();
-    let dot = text.find('.')?;
-    let size: usize = text[..dot].trim().parse().ok()?;
+    let (head, body) = text.trim().split_once('.')?;
+    let size: usize = head.trim().parse().ok()?;
     let mut out = Vec::with_capacity(size);
     let (mut acc, mut bits) = (0u32, 0u32);
-    for ch in text[dot + 1..].bytes() {
+    for ch in body.bytes() {
         let Some(v) = B64.iter().position(|&c| c == ch) else { continue };
         acc |= (v as u32) << bits;
         bits += 6;
@@ -214,11 +213,13 @@ pub fn xml_to_binary(e: &El) -> Vec<u8> {
 }
 
 pub fn xml_from_binary(data: &[u8]) -> Option<El> {
-    if data.len() < 8 || u32::from_le_bytes(data[0..4].try_into().ok()?) != XML_MAGIC {
+    let head = data.get(..8)?;
+    if u32::from_le_bytes([head[0], head[1], head[2], head[3]]) != XML_MAGIC {
         return None;
     }
-    let len = (u32::from_le_bytes(data[4..8].try_into().ok()?) as usize).min(data.len() - 8);
-    let text = String::from_utf8_lossy(&data[8..8 + len]);
+    let rest = &data[8..];
+    let len = (u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize).min(rest.len());
+    let text = String::from_utf8_lossy(&rest[..len]);
     El::parse(text.trim_end_matches('\0')).ok()
 }
 
@@ -277,12 +278,63 @@ mod tests {
         let mut ctrl = El::new("T");
         ctrl.text = "a\u{1}b".into();
         assert_eq!(ctrl.to_single_line(), "<T>a&#1;b</T>");
-        assert!(El::parse("<unclosed").is_err());
+        let mut marked = El::new("T");
+        marked.text = "<x> & \"y\" 'z'".into();
+        assert_eq!(marked.to_single_line(), "<T>&lt;x&gt; &amp; &quot;y&quot; &apos;z&apos;</T>");
+        for bad in ["", "<unclosed", "<a></b>", "<a x=\"1\" x=\"2\"/>", "text"] {
+            assert!(El::parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
-    fn juce_base64_round_trips_and_rejects_bad_headers() {
+    fn builders_children_and_nested_search_follow_the_tree() {
+        let mut e = El::new("Root")
+            .attr("Name", "one")
+            .attr("id", 7)
+            .with_child(El::new("A").attr("v", "1.5").with_child(El::new("X").attr("id", "1")))
+            .with_child(El::new("X").attr("id", "2"));
+        assert_eq!(e.name, "Root");
+        assert_eq!(e.get("name"), Some("one"));
+        assert_eq!(e.get("ID"), Some("7"));
+        assert_eq!(e.child("A").unwrap().get_f("v", 0.0), 1.5);
+        assert_eq!(e.child("A").unwrap().get_i("v", 0), 1);
+        assert_eq!(e.named("X").count(), 1);
+        let mut found = Vec::new();
+        e.find_all("X", &mut found);
+        let ids: Vec<_> = found.iter().map(|x| x.get("id").unwrap()).collect();
+        assert_eq!(ids, ["1", "2"]);
+        e.set("name", "two");
+        assert_eq!(e.get("Name"), Some("two"));
+        assert_eq!(e.attrs.len(), 2);
+    }
+
+    #[test]
+    fn pretty_document_indents_nested_elements_and_trims_text() {
+        let mut root = El::new("Patch")
+            .attr("name", "a & b")
+            .with_child(El::new("Child").attr("id", 1).with_child(El::new("Leaf").attr("v", "x")))
+            .with_child(El::new("Note").attr("v", "line"));
+        root.children[1].text = "  hi  ".into();
+        let expected = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n",
+            "<Patch name=\"a &amp; b\">\n",
+            "  <Child id=\"1\">\n",
+            "    <Leaf v=\"x\"/>\n",
+            "  </Child>\n",
+            "  <Note v=\"line\">hi</Note>\n",
+            "</Patch>\n",
+        );
+        assert_eq!(root.to_document(), expected);
+        let back = El::parse(&root.to_document()).unwrap();
+        assert_eq!(back.child("Note").unwrap().text, "hi");
+    }
+
+    #[test]
+    fn juce_base64_encodes_fixed_groups_and_decodes_body_leniently() {
         assert_eq!(b64_encode(&[]), "0.");
+        assert_eq!(b64_encode(b"a"), "1.gA");
+        assert_eq!(b64_encode(b"ab"), "2.gIF");
+        assert_eq!(b64_encode(b"abc"), "3.gI1X");
         for data in [&b"a"[..], b"ab", b"abc", b"hello world", &[0u8, 255, 128, 1, 2, 3]] {
             let enc = b64_encode(data);
             assert!(enc.starts_with(&format!("{}.", data.len())));
@@ -327,5 +379,18 @@ mod tests {
         invalid.extend_from_slice(b"<x>");
         invalid.push(0);
         assert!(xml_from_binary(&invalid).is_none());
+        // A header with no body and extra trailing bytes after the declared body.
+        let mut empty = Vec::new();
+        empty.extend_from_slice(&XML_MAGIC.to_le_bytes());
+        empty.extend_from_slice(&0u32.to_le_bytes());
+        assert!(xml_from_binary(&empty).is_none());
+        let body = b"<A x=\"1\"/>";
+        let mut padded = Vec::new();
+        padded.extend_from_slice(&XML_MAGIC.to_le_bytes());
+        padded.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        padded.extend_from_slice(body);
+        padded.push(0);
+        padded.extend_from_slice(b"ignored");
+        assert_eq!(xml_from_binary(&padded).unwrap().to_single_line(), "<A x=\"1\"/>");
     }
 }

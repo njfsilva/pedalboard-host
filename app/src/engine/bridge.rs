@@ -122,7 +122,7 @@ pub fn connect(channels: usize, output_rate: f64, block: usize, timing: Arc<Timi
     let capacity = 16384.max(block.saturating_mul(4)).max((block as f64 * ratio * 4.0).ceil() as usize);
     let (tx, rx) = rtrb::RingBuffer::new(capacity * channels.max(1));
     // At worst the producer delivers one frame per packet.
-    let (ptx, prx) = rtrb::RingBuffer::new(capacity + 1);
+    let (ptx, prx) = rtrb::RingBuffer::new(capacity);
     let resume_at = Arc::new(AtomicU64::new(0));
     (
         Writer { samples: tx, packets: ptx, channels, written: 0, dropped: false, resume_at: resume_at.clone() },
@@ -213,8 +213,8 @@ impl Reader {
         let backlog_limit = (prime * 3).max((self.timing.input_rate * 0.080) as usize).min(self.capacity * 3 / 4);
         // Start from the newest `prime` frames instead of playing stale backlog. Once primed,
         // only a known capture loss or a backlog several periods deep is skipped.
-        if available >= backlog_limit || !self.primed && available > prime {
-            skip = skip.max(available - prime);
+        if !self.primed || available >= backlog_limit {
+            skip = skip.max(available.saturating_sub(prime));
         }
         if skip > 0 {
             let Ok(chunk) = self.samples.read_chunk(skip * self.channels) else { return };
@@ -506,6 +506,317 @@ mod tests {
                     assert!((advance - (tone / output).sin() as f32).abs() < 0.001, "recording jump at frame {f}: {advance}");
                 }
                 previous = Some((l, r));
+            }
+        }
+    }
+
+    #[test]
+    fn timing_reports_configured_and_updated_device_latencies() {
+        let timing = Timing::new(48000.0, 96, 24000.0, 72);
+        let delay = timing.delay();
+        assert_eq!((delay.input_ms, delay.output_ms, delay.bridge_ms), (2.0, 3.0, 0.0));
+        assert_eq!(delay.total_ms(0.5), 5.5);
+
+        timing.set_input(Duration::from_micros(1500));
+        timing.set_output(Duration::from_micros(2500));
+        let delay = timing.delay();
+        assert_eq!((delay.input_ms, delay.output_ms, delay.bridge_ms), (1.5, 2.5, 0.0));
+        assert_eq!(delay.total_ms(2.0), 6.0);
+    }
+
+    #[test]
+    fn zero_channel_bridges_ignore_writes_and_reads() {
+        let t = Instant::now();
+        let (mut tx, mut rx) = connect(0, 48000.0, 32, Timing::new(48000.0, 0, 48000.0, 0));
+        tx.write(16, t, |_, _| 1.0);
+        let mut dst = vec![vec![9.0f32; 8]];
+        rx.read(&mut dst, 8, t);
+        assert_eq!(dst, vec![vec![9.0f32; 8]]);
+        assert_eq!(rx.timing.delay().bridge_ms, 0.0);
+    }
+
+    // These exact offsets pin the current low-latency reserve contract: startup prime =
+    // render period + capture period + jitter + 2, capped at half the ring, with a 2 ms fade.
+    // Companion tests below cover continuity, clock drift and resampling bounds; retune these
+    // expectations together if that contract is deliberately changed.
+    #[test]
+    fn connect_sizes_capacity_for_large_blocks_and_oversubscribed_ratios() {
+        let t = Instant::now();
+        let timing = Timing::new(48000.0, 0, 24000.0, 0);
+        let (mut tx, mut rx) = connect(1, 24000.0, 10000, timing);
+        for packet in 0..8 {
+            tx.write(10000, t, |_, _| (packet + 1) as f32);
+        }
+        let mut dst = vec![vec![0.0; 1000]];
+        rx.read(&mut dst, 1000, t);
+        // Capacity is 10000 * 2 * 4 = 80000 frames, so the whole 8-packet backlog fits
+        // and trimming retains the newest 12146 frames, which all carry packet 7's value.
+        assert!((dst[0][96] - 7.0).abs() < 0.01, "retained wrong slice: {}", dst[0][96]);
+    }
+
+    #[test]
+    fn stereo_ring_full_allows_only_free_frames() {
+        let t = Instant::now();
+        let (mut tx, mut rx) = connect(2, 48000.0, 1024, Timing::new(48000.0, 0, 48000.0, 0));
+        for _ in 0..153 {
+            tx.write(100, t, |_, _| 0.0);
+        }
+        tx.write(84, t, |_, _| 0.0);
+        // 1000 stereo frames are free; the write must accept exactly those 1000 frames.
+        tx.write(1500, t, |_, ch| 777.0 + ch as f32);
+        let mut dst = vec![vec![0.0; 100]; 2];
+        rx.read(&mut dst, 100, t);
+        assert!((dst[0][96] - 777.0).abs() < 0.01, "left marker missing: {}", dst[0][96]);
+        assert!((dst[1][96] - 778.0).abs() < 0.01, "right marker missing: {}", dst[1][96]);
+    }
+
+    #[test]
+    fn startup_trim_uses_capture_period_jitter_and_safety_reserve() {
+        let t = Instant::now();
+        let (mut tx, mut rx) = connect(1, 48000.0, 1024, Timing::new(48000.0, 0, 48000.0, 0));
+        let mut base = 0usize;
+        for _ in 0..20 {
+            let b = base;
+            tx.write(160, t, move |f, _| (b + f) as f32);
+            base += 160;
+        }
+        let mut dst = vec![vec![0.0; 100]];
+        rx.read(&mut dst, 100, t);
+        // prime = 100 render + 160 capture + 80 jitter (half the capture period) + 2 = 342.
+        assert!((dst[0][96] - 2954.0).abs() < 0.05, "trim landed at {}", dst[0][96]);
+    }
+
+    #[test]
+    fn startup_trim_respects_half_capacity_ceiling() {
+        let t = Instant::now();
+        let (mut tx, mut rx) = connect(1, 48000.0, 1024, Timing::new(48000.0, 0, 48000.0, 0));
+        let mut base = 0usize;
+        for _ in 0..56 {
+            let b = base;
+            tx.write(160, t, move |f, _| (b + f) as f32);
+            base += 160;
+        }
+        let b = base;
+        tx.write(40, t, move |f, _| (b + f) as f32);
+        let mut dst = vec![vec![0.0; 8000]];
+        rx.read(&mut dst, 8000, t);
+        // render + reserve = 8242 is capped at capacity / 2 = 8192, so trimming starts at 808.
+        assert!((dst[0][96] - 904.0).abs() < 0.25, "half-capacity trim landed at {}", dst[0][96]);
+    }
+
+    #[test]
+    fn observe_render_period_reports_needed_frames_for_the_rate_ratio() {
+        let (_, mut rx) = connect(1, 24000.0, 32, Timing::new(48000.0, 0, 24000.0, 0));
+        assert_eq!(rx.observe_render_period(32), 64);
+        assert_eq!(rx.observe_render_period(33), 66);
+
+        let (_, mut rx) = connect(1, 48000.0, 32, Timing::new(48000.0, 0, 48000.0, 0));
+        assert_eq!(rx.observe_render_period(33), 33);
+
+        let (_, mut rx) = connect(1, 48000.0, 32, Timing::new(44100.0, 0, 48000.0, 0));
+        assert_eq!(rx.observe_render_period(32), 30);
+    }
+
+    #[test]
+    fn latency_measures_the_packet_and_offset_of_the_rendered_frame() {
+        let start = Instant::now();
+        let timing = Timing::new(48000.0, 0, 48000.0, 0);
+        let (mut tx, mut rx) = connect(1, 48000.0, 64, timing.clone());
+        for packet in 0..5 {
+            tx.write(64, start + Duration::from_millis(packet * 10), |_, _| 1.0);
+        }
+        let mut dst = vec![vec![0.0; 32]];
+        rx.read(&mut dst, 32, start + Duration::from_millis(25));
+        let first = timing.delay();
+        // The callback starts at source frame 174, inside packet 2 (first frame 128, received at 20 ms).
+        assert!((first.bridge_ms - (5.0 - 46.0 / 48.0)).abs() < 0.003, "first wait was {}", first.bridge_ms);
+        rx.read(&mut dst, 32, start + Duration::from_millis(35));
+        let second = timing.delay();
+        // The next callback starts at source frame 206, inside packet 3 (first frame 192, received at 30 ms).
+        assert!((second.bridge_ms - (5.0 - 14.0 / 48.0)).abs() < 0.003, "second wait was {}", second.bridge_ms);
+    }
+
+    #[test]
+    fn capture_overflow_truncates_then_resume_skips_stale_audio() {
+        let t = Instant::now();
+        let timing = Timing::new(48000.0, 0, 48000.0, 0);
+        let (mut tx, mut rx) = connect(1, 48000.0, 32, timing);
+        for _ in 0..512 {
+            tx.write(32, t, |_, _| 0.0);
+        }
+        let mut dst = vec![vec![0.0; 32]];
+        rx.read(&mut dst, 32, t);
+        for _ in 0..509 {
+            tx.write(32, t, |_, _| 2.0);
+        }
+        tx.write(32, t, |_, _| 2.0); // truncated to the 14 free frames
+        rx.read(&mut dst, 32, t);
+        tx.write(32, t, |_, _| 3.0);
+        rx.read(&mut dst, 32, t);
+        // The retained stale audio must be skipped rather than replayed; only the pre-resume
+        // fade tail may appear.
+        assert!(dst[0][31] < 0.9, "resume replayed stale capture: {}", dst[0][31]);
+        let mut steady = 0.0;
+        for _ in 0..6 {
+            tx.write(32, t, |_, _| 3.0);
+            rx.read(&mut dst, 32, t);
+            steady = dst[0][31];
+        }
+        assert!((steady - 3.0).abs() < 0.001, "resume never returned to new audio: {steady}");
+    }
+
+    #[test]
+    fn input_duration_backlog_limit_trims_before_capacity_clamp() {
+        let t = Instant::now();
+        let (mut tx, mut rx) = connect(1, 48000.0, 32, Timing::new(48000.0, 0, 48000.0, 0));
+        for _ in 0..3 {
+            tx.write(64, t, |_, _| 0.0);
+        }
+        let mut dst = vec![vec![0.0; 32]];
+        rx.read(&mut dst, 32, t);
+        for _ in 0..76 {
+            tx.write(100, t, |_, _| 1.0);
+        }
+        tx.write(286, t, |_, _| 5.0);
+        rx.read(&mut dst, 32, t);
+        // 80 ms of input sets the backlog limit to 3840 frames, well below the capacity clamp.
+        assert!(dst[0][31] > 1.0, "80 ms backlog was not trimmed: {}", dst[0][31]);
+    }
+
+    #[test]
+    fn prime_backlog_limit_trims_when_queue_exceeds_three_primes() {
+        let t = Instant::now();
+        let (mut tx, mut rx) = connect(1, 48000.0, 256, Timing::new(48000.0, 0, 48000.0, 0));
+        for _ in 0..3 {
+            tx.write(1100, t, |_, _| 0.0);
+        }
+        let mut dst = vec![vec![0.0; 100]];
+        rx.read(&mut dst, 100, t);
+        for _ in 0..2 {
+            tx.write(1100, t, |_, _| 1.0);
+        }
+        tx.write(474, t, |_, _| 1.0);
+        rx.read(&mut dst, 100, t);
+        // 3920 frames is above the 3840 floor but below three primes (4038), so it stays queued.
+        assert!(dst[0][95] < 0.1, "three-prime backlog should not trim yet: {}", dst[0][95]);
+    }
+
+    #[test]
+    fn capacity_backlog_limit_clamps_at_three_quarters() {
+        let t = Instant::now();
+        let (mut tx, mut rx) = connect(1, 48000.0, 32, Timing::new(48000.0, 0, 48000.0, 0));
+        for _ in 0..3 {
+            tx.write(5000, t, |_, _| 0.0);
+        }
+        let mut dst = vec![vec![0.0; 100]];
+        rx.read(&mut dst, 100, t);
+        tx.write(5000, t, |_, _| 1.0);
+        tx.write(2854, t, |_, _| 1.0);
+        rx.read(&mut dst, 100, t);
+        // 13000 frames exceeds 3/4 of the 16384 frame capacity, so the stale start is skipped.
+        assert!(dst[0][95] > 0.8, "three-quarter capacity backlog was not trimmed: {}", dst[0][95]);
+    }
+
+    #[test]
+    fn fades_span_short_callbacks_and_underrun_resumes_smoothly() {
+        let t = Instant::now();
+        let timing = Timing::new(24000.0, 0, 24000.0, 0);
+        let (mut tx, mut rx) = connect(1, 24000.0, 16, timing);
+        let mut dst = vec![vec![0.0; 16]];
+        for _ in 0..10 {
+            tx.write(16, t, |_, _| 1.0);
+        }
+
+        let mut fade_in = Vec::new();
+        for _ in 0..3 {
+            rx.read(&mut dst, 16, t);
+            fade_in.extend_from_slice(&dst[0]);
+        }
+        for (i, &sample) in fade_in.iter().enumerate() {
+            let expected = (i + 1) as f32 / 48.0;
+            assert!((sample - expected).abs() < 1e-4, "fade-in sample {i} was {sample}, expected {expected}");
+        }
+
+        tx.write(16, t, |_, _| 1.0);
+        rx.read(&mut dst, 16, t);
+        assert!(dst[0].iter().all(|&s| (s - 1.0).abs() < 1e-4));
+
+        let mut underrun = vec![1.0f32];
+        for _ in 0..5 {
+            rx.read(&mut dst, 16, t);
+            underrun.extend_from_slice(&dst[0]);
+        }
+        for pair in underrun.windows(2) {
+            assert!(pair[1] <= pair[0] + 1e-5, "underrun rose from {} to {}", pair[0], pair[1]);
+            assert!((pair[0] - pair[1]).abs() <= 1.0 / 48.0 + 0.002, "underrun jumped from {} to {}", pair[0], pair[1]);
+        }
+        assert!(underrun.last().is_some_and(|&s| s.abs() < 1e-5), "underrun did not reach silence");
+
+        // Resume with a negative signal after the fade has gone silent.
+        for _ in 0..3 {
+            tx.write(32, t, |_, _| -0.8);
+        }
+        let mut resume = Vec::new();
+        for _ in 0..3 {
+            rx.read(&mut dst, 16, t);
+            resume.extend_from_slice(&dst[0]);
+        }
+        assert!(resume[0].abs() < 0.02, "resume started with a jump: {}", resume[0]);
+        for pair in resume.windows(2) {
+            assert!((pair[0] - pair[1]).abs() <= 0.8 / 48.0 + 0.002, "resume jumped from {} to {}", pair[0], pair[1]);
+        }
+        assert!((resume[47] + 0.8).abs() < 0.002, "resume did not complete fade-in: {}", resume[47]);
+
+        tx.write(32, t, |_, _| -0.8);
+        rx.read(&mut dst, 16, t);
+        assert!(dst[0].iter().all(|&s| (s + 0.8).abs() < 1e-4));
+    }
+
+    #[test]
+    fn clock_drift_correction_keeps_bounded_latency_for_faster_and_slower_capture() {
+        let start = Instant::now();
+        let rate = 48000.0;
+        let block = 64usize;
+        for drift in [1.0005f64, 0.9995] {
+            let timing = Timing::new(rate, 0, rate, 0);
+            let (mut tx, mut rx) = connect(1, rate, block, timing.clone());
+            let mut dst = vec![vec![0.0; block]];
+            let mut next_input = 0.0f64;
+            for callback in 0..(20.0 * rate / block as f64) as usize {
+                let now = callback as f64 * block as f64 / rate;
+                while next_input <= now + 1e-12 {
+                    tx.write(block, start + Duration::from_secs_f64(next_input), |_, _| 0.5);
+                    next_input += block as f64 / (rate * drift);
+                }
+                rx.read(&mut dst, block, start + Duration::from_secs_f64(now));
+                if now > 0.2 {
+                    assert!(dst[0].iter().all(|&s| s == 0.5), "gap at {now}s with drift {drift}");
+                    let bridge = timing.delay().bridge_ms;
+                    assert!(bridge > 0.0 && bridge < 12.0, "bridge latency {bridge} ms at {now}s with drift {drift}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resampling_interpolates_fractional_positions_across_three_channels_and_packets() {
+        let t = Instant::now();
+        let timing = Timing::new(48000.0, 0, 32000.0, 0);
+        let (mut tx, mut rx) = connect(3, 32000.0, 48, timing);
+        for packet in 0..4 {
+            let base = packet * 48;
+            tx.write(48, t, move |f, ch| (base + f) as f32 + 100.0 * ch as f32);
+        }
+        let mut dst = vec![vec![0.0; 40]; 3];
+        rx.read(&mut dst, 40, t);
+        // Startup trims 34 frames; the 40 output frames walk source positions 34 + 1.5 f,
+        // crossing the packet boundary at source frame 48, with channels 100 apart.
+        for f in 0..40 {
+            let gain = (f + 1) as f32 / 64.0;
+            for ch in 0..3 {
+                let got = dst[ch][f] / gain;
+                let expected = 34.0 + 1.5 * f as f32 + 100.0 * ch as f32;
+                assert!((got - expected).abs() < 0.05, "channel {ch} frame {f} was {got}, expected {expected}");
             }
         }
     }

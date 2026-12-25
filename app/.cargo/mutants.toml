@@ -1,0 +1,26 @@
+# Core mutation-testing gate for deterministic logic and audio data paths.
+# UI rendering, COM/audio-driver device wrappers and tests needing real hardware/plugins are
+# outside this gate. Hardware-only functions inside included files use #[mutants::skip] with a reason.
+# Run from app/: cargo mutants --in-place
+examine_globs = [
+    "src/app_mappings.rs",
+    "src/builtins/sound_files.rs",
+    "src/colours.rs",
+    "src/engine/bridge.rs",
+    "src/engine/latency.rs",
+    "src/engine/mixed.rs",
+    "src/engine/mod.rs",
+    "src/engine/rt.rs",
+    "src/graph.rs",
+    "src/midi.rs",
+    "src/osc.rs",
+    "src/pdl.rs",
+    "src/plugins/mod.rs",
+    "src/plugins/vst3.rs",
+    "src/plugins/vst3/host.rs",
+    "src/settings.rs",
+    "src/tempo.rs",
+]
+minimum_test_timeout = 120.0
+# Unrelated UI ticker timing test outside the gate; skip it so parallel mutation shards don't flake.
+additional_cargo_test_args = ["--", "--skip", "plugins::editor::tests::ticks_arrive_every_period_and_never_pile_up"]

@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use super::{Plan, StepKind};
 
 #[derive(Default)]
@@ -31,28 +33,23 @@ pub struct LatencyRoutes {
     steps: Vec<Route>,
     device_inputs: Vec<usize>,
     output_sources: Vec<usize>,
-    buffer_count: usize,
 }
 
 impl Plan {
     pub fn latency_routes(&self) -> LatencyRoutes {
         let output_sources: Vec<_> = self.dev_out.iter().flat_map(|(sources, _)| sources.iter().copied()).collect();
-        let buffer_count = self.pool.len() / self.max_block + self.dev_channels;
-        let mut feeds_output = vec![false; buffer_count];
-        for &source in &output_sources {
-            feeds_output[source] = true;
-        }
+        let mut feeds_output: HashSet<usize> = output_sources.iter().copied().collect();
         let mut steps = Vec::new();
         for step in self.steps.iter().rev() {
-            if step.kind == StepKind::Proc && step.outs.iter().any(|&out| feeds_output[out]) {
+            if step.kind == StepKind::Proc && step.outs.iter().any(|out| feeds_output.contains(out)) {
                 for &source in step.sources.iter().flatten() {
-                    feeds_output[source] = true;
+                    feeds_output.insert(source);
                 }
                 steps.push(Route { id: step.cell.id, inputs: step.sources.clone(), outputs: step.outs.clone() });
             }
         }
         steps.reverse();
-        LatencyRoutes { steps, device_inputs: self.dev_in.clone(), output_sources, buffer_count }
+        LatencyRoutes { steps, device_inputs: self.dev_in.clone(), output_sources }
     }
 }
 
@@ -60,27 +57,26 @@ impl LatencyRoutes {
     /// Parallel inputs arrive independently. The latest one determines the output delay.
     pub fn output_samples(&self, mut latency: impl FnMut(u32) -> NodeLatency) -> u64 {
         // A connected zero-delay signal is different from a cable with no source behind it.
-        let mut delays = vec![None; self.buffer_count];
-        for &input in &self.device_inputs {
-            delays[input] = Some(0);
-        }
+        let mut delays: HashMap<usize, Option<u64>> =
+            self.device_inputs.iter().map(|&input| (input, Some(0))).collect();
         for step in &self.steps {
             match latency(step.id) {
                 NodeLatency::Process { samples, generates_audio } => {
-                    let input = step.inputs.iter().flatten().filter_map(|&buffer| delays[buffer]).max().or(generates_audio.then_some(0));
+                    let input = step.inputs.iter().flatten().filter_map(|buffer| delays.get(buffer).copied().flatten()).max().or(generates_audio.then_some(0));
                     for &out in &step.outputs {
-                        delays[out] = input.map(|delay| delay + u64::from(samples));
+                        delays.insert(out, input.map(|delay| delay + u64::from(samples)));
                     }
                 }
                 NodeLatency::PassThrough { generates_audio } => {
                     for (&out, sources) in step.outputs.iter().zip(&step.inputs) {
-                        delays[out] = sources.iter().filter_map(|&buffer| delays[buffer]).max().or(generates_audio.then_some(0));
+                        let delay = sources.iter().filter_map(|buffer| delays.get(buffer).copied().flatten()).max().or(generates_audio.then_some(0));
+                        delays.insert(out, delay);
                     }
                 }
                 NodeLatency::Silent => {}
             }
         }
-        self.output_sources.iter().filter_map(|&buffer| delays[buffer]).max().unwrap_or(0)
+        self.output_sources.iter().filter_map(|buffer| delays.get(buffer).copied().flatten()).max().unwrap_or(0)
     }
 }
 

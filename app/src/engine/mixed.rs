@@ -6,10 +6,31 @@ use crate::settings::AudioConfig;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+fn has_active_inputs(active: &[u32]) -> bool {
+    !active.is_empty()
+}
+
+pub(super) fn lost_flag(reset: bool, failed: &AtomicBool) -> bool {
+    reset || failed.swap(false, Ordering::Relaxed)
+}
+
+/// Applies a driver-reported latency change to the bridge's input or output side.
+fn apply_driver_latency(timing: &Timing, info: &DeviceInfo, asio_input: bool, updated: Option<(u32, u32)>) {
+    let Some((input, output)) = updated else {
+        return;
+    };
+    if asio_input {
+        let samples = if has_active_inputs(&info.active_ins) { input } else { 0 };
+        timing.set_input(std::time::Duration::from_secs_f64(samples as f64 / timing.input_rate));
+    } else {
+        timing.set_output(std::time::Duration::from_secs_f64(output as f64 / info.sample_rate));
+    }
+}
+
 pub struct MixedDevice {
     pub asio: AsioDevice,
     windows: Option<WasapiStream>,
-    failed: Arc<AtomicBool>,
+    pub(super) failed: Arc<AtomicBool>,
     asio_input: bool,
 }
 
@@ -60,14 +81,21 @@ impl MixedDevice {
             info.name = format!("{} → {}", input.as_ref().map_or("No input", |i| i.name.as_str()), info.name);
             info.backend = "WASAPI → ASIO".into();
             info.mixed = Some(timing.clone());
-            match input.as_mut() {
-                Some(i) if !i.active.is_empty() => Some(i.build(InputSink::Mixed(writer, i.active.clone(), timing), failed.clone())?),
-                _ => None,
+            if let Some(i) = input.as_mut() {
+                if has_active_inputs(&i.active) {
+                    Some(i.build(InputSink::Mixed(writer, i.active.clone(), timing), failed.clone())?)
+                } else {
+                    None
+                }
+            } else {
+                None
             }
         };
         Ok((Self { asio, windows, failed, asio_input }, info))
     }
 
+    #[mutants::skip]
+    // Starts the live ASIO and WASAPI hardware streams.
     pub fn start(&mut self) -> Result<(), String> {
         if self.asio_input {
             self.asio.start()?;
@@ -81,20 +109,11 @@ impl MixedDevice {
         Ok(())
     }
 
-    pub fn device_lost(&self) -> bool {
-        super::asio::reset_requested() || self.failed.swap(false, Ordering::Relaxed)
-    }
-
+    #[mutants::skip]
+    // Queries a live ASIO driver for latency changes; apply_driver_latency is tested directly.
     pub fn delay(&self, info: &DeviceInfo) -> Option<bridge::Delay> {
         let timing = info.mixed.as_ref()?;
-        if let Some((input, output)) = self.asio.updated_latencies() {
-            if self.asio_input {
-                let samples = if info.active_ins.is_empty() { 0 } else { input };
-                timing.set_input(std::time::Duration::from_secs_f64(samples as f64 / timing.input_rate));
-            } else {
-                timing.set_output(std::time::Duration::from_secs_f64(output as f64 / info.sample_rate));
-            }
-        }
+        apply_driver_latency(timing, info, self.asio_input, self.asio.updated_latencies());
         Some(timing.delay())
     }
 }
@@ -104,6 +123,60 @@ mod tests {
     use super::*;
     use crate::engine::Engine;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn an_input_route_is_built_only_when_at_least_one_channel_is_selected() {
+        assert!(!has_active_inputs(&[]));
+        assert!(has_active_inputs(&[0]));
+        assert!(has_active_inputs(&[0, 1]));
+    }
+
+    #[test]
+    fn a_mixed_route_failure_is_reported_and_consumed_once() {
+        let failed = AtomicBool::new(false);
+        assert!(!lost_flag(false, &failed));
+        assert!(!failed.load(Ordering::Relaxed));
+
+        failed.store(true, Ordering::Relaxed);
+        assert!(lost_flag(false, &failed));
+        assert!(!failed.load(Ordering::Relaxed));
+        assert!(!lost_flag(false, &failed));
+
+        assert!(lost_flag(true, &failed));
+        failed.store(true, Ordering::Relaxed);
+        // A pending reset reports first and leaves the failure flag for the next check.
+        assert!(lost_flag(true, &failed));
+        assert!(failed.load(Ordering::Relaxed));
+        assert!(lost_flag(false, &failed));
+        assert!(!failed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn driver_latency_updates_use_the_selected_direction_and_rate() {
+        let info = DeviceInfo { sample_rate: 48000.0, active_ins: vec![0, 1], ..Default::default() };
+        let timing = Timing::new(48000.0, 0, 44100.0, 0);
+        apply_driver_latency(&timing, &info, true, None);
+        assert_eq!((timing.delay().input_ms, timing.delay().output_ms), (0.0, 0.0));
+
+        // ASIO input: samples are at the ASIO input rate.
+        apply_driver_latency(&timing, &info, true, Some((480, 960)));
+        let d = timing.delay();
+        assert!((d.input_ms - 10.0).abs() < 1e-9, "input was {}", d.input_ms);
+        assert_eq!(d.output_ms, 0.0);
+
+        // With no active input channels the ASIO input latency is treated as zero.
+        let silent = DeviceInfo { sample_rate: 48000.0, active_ins: Vec::new(), ..Default::default() };
+        let timing = Timing::new(48000.0, 0, 44100.0, 0);
+        apply_driver_latency(&timing, &silent, true, Some((480, 960)));
+        assert_eq!((timing.delay().input_ms, timing.delay().output_ms), (0.0, 0.0));
+
+        // ASIO output: samples are at the output device's rate, not the input rate.
+        let timing = Timing::new(44100.0, 0, 48000.0, 0);
+        apply_driver_latency(&timing, &info, false, Some((480, 960)));
+        let d = timing.delay();
+        assert_eq!(d.input_ms, 0.0);
+        assert!((d.output_ms - 20.0).abs() < 1e-9, "output was {}", d.output_ms);
+    }
 
     #[test]
     #[ignore = "requires an ASIO capture device and WASAPI output"]

@@ -52,12 +52,13 @@ pub const AUDIO_CONNECTION: usize = 20;
 pub const PARAM_CONNECTION: usize = 21;
 
 pub fn argb(v: u32) -> Color32 {
-    Color32::from_rgba_unmultiplied((v >> 16) as u8, (v >> 8) as u8, v as u8, (v >> 24) as u8)
+    let [a, r, g, b] = v.to_be_bytes();
+    Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
 pub fn to_argb(c: Color32) -> u32 {
     let [r, g, b, a] = c.to_srgba_unmultiplied();
-    (a as u32) << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32
+    u32::from_be_bytes([a, r, g, b])
 }
 
 /// JUCE's `PixelARGB::premultiply`: see-through colours are premultiplied in sRGB values and
@@ -161,7 +162,7 @@ impl Scheme {
     /// A colour ready to draw: stored as the colour dialog edits it, premultiplied as JUCE does.
     pub fn get(&self, idx: usize) -> Color32 {
         let c = self.stored(idx);
-        if c.a() == 255 || c.a() == 0 {
+        if matches!(c.a(), 0 | 255) {
             return c;
         }
         let [r, g, b, a] = c.to_srgba_unmultiplied();
@@ -213,6 +214,13 @@ mod tests {
         assert_eq!([t.r(), t.g(), t.b(), t.a()], [77, 72, 64, 128]);
         assert_eq!(s.get(WINDOW_BG), Color32::from_rgb(0xEE, 0xEC, 0xE1));
         assert!(s.to_xml().contains("809a9181"));
+        assert_eq!(s.straight(TICK_BOX), [0x9A, 0x91, 0x81, 0x80]);
+        // Additive (alpha 0) stored colours pass through get unchanged, and missing slots are black.
+        let mut s = Scheme::default();
+        s.colours[TEXT] = Color32::from_rgb_additive(10, 20, 30);
+        assert_eq!(s.get(TEXT).to_array(), [10, 20, 30, 0]);
+        assert_eq!(s.get(999), Color32::BLACK);
+        assert_eq!(s.straight(999), [0, 0, 0, 255]);
     }
 
     #[test]
@@ -222,6 +230,17 @@ mod tests {
         assert_eq!(overlaid([255; 4], mult_alpha(tick, 0.3)), [239, 238, 235, 255]);
         assert_eq!(overlaid([255; 4], tick), [204, 199, 191, 255]);
         assert_eq!(overlaid([0, 0, 0, 0], tick), tick, "nothing underneath gives the top colour");
+        // Translucent and opaque destinations exercise JUCE's alpha rounding and channel scaling.
+        assert_eq!(overlaid([200, 150, 100, 128], [100, 50, 25, 128]), [132, 82, 49, 192]);
+        assert_eq!(overlaid([10, 20, 30, 255], [200, 100, 50, 64]), [58, 40, 35, 255]);
+    }
+
+    #[test]
+    fn premultiplied_over_blends_channels_and_alpha() {
+        let src = Color32::from_rgba_premultiplied(10, 100, 200, 128);
+        let dst = Color32::from_rgba_premultiplied(200, 50, 25, 200);
+        assert_eq!(over(src, dst).to_array(), [110, 125, 212, 228]);
+        assert_eq!(over(Color32::from_rgb(10, 20, 30), Color32::from_rgb(200, 100, 50)).to_array(), [10, 20, 30, 255]);
     }
 
     #[test]
@@ -237,16 +256,34 @@ mod tests {
         assert_eq!(back.straight(WINDOW_BG), [0x11, 0x22, 0x33, 0xFF]);
         // Only known names and valid hex are accepted; missing colours keep the defaults.
         let partial = r#"<Pedalboard2ColourScheme>
-            <Colour name="Text Colour" value="ff102030"/>
+            <colour name="Text Colour" value=" ff102030 "/>
             <Colour name="Nope" value="ff000000"/>
             <Colour name="Plugin Border" value="zzz"/>
+            <Colour name="Field Background"/>
+            <Colour value="ff445566"/>
         </Pedalboard2ColourScheme>"#;
         let p = Scheme::from_xml(partial, "p").unwrap();
         assert_eq!(to_argb(p.colours[TEXT]), 0xFF102030);
         assert_eq!(p.colours[PLUGIN_BORDER], Scheme::default().colours[PLUGIN_BORDER]);
+        assert_eq!(p.colours[FIELD_BG], Scheme::default().colours[FIELD_BG]);
         assert_eq!(p.name, "p");
         assert!(Scheme::from_xml("<Other/>", "x").is_none());
         assert!(Scheme::from_xml("not xml", "x").is_none());
+    }
+
+    #[test]
+    fn brighter_and_darker_unpremultiply_translucent_colours() {
+        // Raw premultiplied colours with an odd and even alpha exercise JUCE's rounding.
+        let low = Color32::from_rgba_premultiplied(1, 64, 127, 128);
+        assert_eq!(brighter(low, 1.0).to_array(), [64, 95, 127, 128]);
+        assert_eq!(darker(low, 1.0).to_array(), [0, 32, 63, 128]);
+        let odd = Color32::from_rgba_premultiplied(3, 64, 127, 129);
+        assert_eq!(brighter(odd, 0.5).to_array(), [45, 85, 127, 129]);
+        assert_eq!(darker(odd, 0.5).to_array(), [2, 42, 84, 129]);
+        // Fully transparent colours keep the zero-alpha premultiplied result.
+        let clear = Color32::from_rgba_premultiplied(10, 20, 30, 0);
+        assert_eq!(brighter(clear, 1.0).to_array(), [0, 0, 0, 0]);
+        assert_eq!(darker(clear, 1.0).to_array(), [0, 0, 0, 0]);
     }
 
     #[test]
@@ -259,9 +296,11 @@ mod tests {
         assert_eq!(mult_brightness([0, 0, 0, 7], 0.5), [0, 0, 0, 7]);
         assert_eq!(mult_brightness([100, 50, 25, 9], 0.5), [50, 25, 13, 9]);
         assert_eq!(mult_brightness([100, 50, 25, 9], 4.0), [255, 128, 64, 9]);
+        assert_eq!(mult_brightness([100, 50, 25, 9], -1.0), [0, 0, 0, 9]);
         assert_eq!(darker(Color32::from_rgb(200, 100, 50), 1.0).to_srgba_unmultiplied(), [100, 50, 25, 255]);
         assert_eq!(brighter(Color32::from_rgb(100, 0, 200), 1.0).to_srgba_unmultiplied(), [177, 127, 227, 255]);
         assert_eq!(draw([255, 128, 0, 128]).to_array(), [127, 64, 0, 128]);
         assert_eq!(draw([10, 20, 30, 0]).to_array(), [0, 0, 0, 0]);
+        assert_eq!(draw([10, 20, 30, 255]).to_array(), [10, 20, 30, 255]);
     }
 }
